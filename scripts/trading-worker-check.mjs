@@ -8,7 +8,7 @@ import { DEFAULT_SETTINGS, newPaper } from "../lib/trading.ts";
 const {publicKey,privateKey}=generateKeyPairSync("ec",{namedCurve:"prime256v1"});
 const publicPem=publicKey.export({type:"spki",format:"pem"});
 const cronToken="a".repeat(64), tokenHash=createHash("sha256").update(cronToken).digest("hex");
-let state={id:"default",generation:"test-generation",revision:0,running:false,settings:DEFAULT_SETTINGS,
+let state={id:"default",generation:"test-generation",revision:0,running:false,settings:{...DEFAULT_SETTINGS,marketMode:"single"},
   paper:newPaper(100),quote:null,signal:null,last_tick_ms:null,last_success_ms:null,last_error:null,tick_count:0,updated_at:new Date().toISOString()};
 let handler,marketCalls=0,conflict=false;
 globalThis.Deno={env:{get:key=>key==="SUPABASE_URL"?"https://trading-test.invalid":key==="SUPABASE_SERVICE_ROLE_KEY"?"test-server-key":undefined},serve(fn){handler=fn;}};
@@ -28,7 +28,13 @@ globalThis.fetch=async (input,opts={})=>{
    return Response.json([state]);
   }
  }
- if(u.hostname==="api.kraken.com"){marketCalls++;return Response.json(u.pathname.endsWith("/OHLC")?{error:[],result:{TEST:raw,last:0}}:{error:[],result:{TEST:{a:["100.05"],b:["100"]}}});}
+ if(u.hostname==="api.kraken.com"){
+  marketCalls++;
+  const pair=u.searchParams.get("pair"),keys=pair?pair.split(","):["BTC/EUR","ETH/EUR","SOL/EUR","USDT/EUR","ABC/EUR"];
+  if(u.pathname.endsWith("/AssetPairs"))return Response.json({error:[],result:Object.fromEntries(keys.map(k=>[k,{wsname:k,status:"online",ordermin:"0.001",costmin:"1"}]))});
+  if(u.pathname.endsWith("/OHLC"))return Response.json({error:[],result:{[pair]:raw,last:0}});
+  return Response.json({error:[],result:Object.fromEntries(keys.map(k=>[k,{a:["100.05"],b:["100"],v:["2000","3000"],p:["100","100"],h:["110","110"],l:["90","90"]}]))});
+ }
  throw Error("Unexpected request "+u.origin);
 };
 const source=readFileSync(new URL("../supabase/functions/facturas-trading/index.ts",import.meta.url),"utf8")
@@ -65,7 +71,7 @@ try{
  assert.equal((await (await tick()).json()).reason,"paused");
  assert.equal(marketCalls,calls);
  const prior=state.generation;
- assert.equal((await action("reset",prior,{settings:{...DEFAULT_SETTINGS,capital:150}})).status,200);
+ assert.equal((await action("reset",prior,{settings:{...DEFAULT_SETTINGS,marketMode:"single",capital:150}})).status,200);
  assert.equal(state.paper.cash,150);
  assert.notEqual(state.generation,prior);
  assert.equal((await action("start",prior)).status,409);
@@ -74,5 +80,21 @@ try{
  assert.equal((await (await tick()).json()).reason,"conflict");
  assert.equal(state.running,false);
  assert.equal(state.tick_count,0);
+ await action("reset",state.generation,{settings:{...DEFAULT_SETTINGS,marketMode:"auto",capital:100}});
+ await action("start");
+ assert.equal((await (await tick()).json()).reason,"processed");
+ assert.equal(state.lab.universeCount,4);
+ assert.equal(state.lab.forecasts.length,4);
+ assert.ok(state.lab.exploration.position,"Exploration opens with real model estimate even when net forecast is insufficient");
+ assert.ok(state.lab.reference);
+ assert.equal(state.paper.initial,100);
+ assert.equal(state.lab.exploration.initial,100);
+ const opened=state.lab.exploration.position;
+ assert.ok(opened.probability>=0 && opened.probability<=1);
+ assert.equal((await action("close")).status,200);
+ assert.equal(state.lab.exploration.position,null);
+ assert.equal(state.lab.exploration.closedCount,1);
+ assert.equal(state.lab.exploration.trades[0].pair,opened.pair);
+ assert.equal(state.running,false);
  console.log("Trading cloud worker checks OK");
 }finally{globalThis.fetch=oldFetch;delete globalThis.Deno;}
