@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+assert.equal(readFileSync(new URL("../lib/trading.ts",import.meta.url),"utf8"),readFileSync(new URL("../supabase/functions/facturas-trading/engine.ts",import.meta.url),"utf8"),"Cloud engine must match the same engine used for the backtest");
 import {DEFAULT_SETTINGS,normalizeSettings,newPaper,paperTick,closePaper,liquidationValue,generateSignal,runBacktest} from "../lib/trading.ts";
 
 // Synthetic deterministic fixtures; no market claim or external API call.

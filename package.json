@@ -1,12 +1,12 @@
 {
   "name": "facturas",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "test:stability": "node scripts/stability-check.mjs && node --experimental-strip-types scripts/trading-check.mjs"
+    "test:stability": "node scripts/stability-check.mjs && node --experimental-strip-types scripts/trading-check.mjs && node --experimental-strip-types scripts/trading-worker-check.mjs"
   },
   "dependencies": {
     "next": "^15.0.0",

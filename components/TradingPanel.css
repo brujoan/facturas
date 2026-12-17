@@ -73,3 +73,5 @@
 @media(max-width:700px){.tr-toolbar,.tr-header{align-items:flex-start;flex-direction:column}.tr-header-actions{align-items:flex-start}.tr-mode{white-space:normal}.tr-form{grid-template-columns:repeat(2,minmax(0,1fr))}.trading-panel .panel{padding:16px}.tr-backtest-info{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:400px){.tr-form{grid-template-columns:minmax(0,1fr)}.tr-quote{grid-template-columns:repeat(2,minmax(0,1fr))}.tr-actions .button{padding:9px 10px}}
 .trading-root[hidden]{display:none!important}.trading-root>.trading-panel{max-width:1440px;margin:0 auto}
+.tr-cloud-info{display:flex;flex-wrap:wrap;gap:8px 18px;margin:0 0 16px;padding:10px 12px;border:1px solid var(--line);border-radius:11px;color:var(--muted);background:#fff;font-size:12px}
+.tr-cloud-info span{display:inline-flex;align-items:center;gap:5px}.tr-cloud-info b{color:var(--text);font-weight:650}
