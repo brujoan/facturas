@@ -1,13 +1,13 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { SESSION_COOKIE, verifySessionToken } from "@/lib/auth";
-import { PAIRS, type Market, type Pair, type Candle } from "@/lib/trading";
+import { isPair, type Market, type Pair, type Candle } from "@/lib/trading";
 
 export const dynamic = "force-dynamic";
-const symbols: Record<Pair,string> = {"BTC/EUR":"XBTEUR","ETH/EUR":"ETHEUR","SOL/EUR":"SOLEUR"};
+
 type KrakenResponse = { error?: string[]; result?: Record<string,unknown> };
 async function getKraken(endpoint:string,pair:Pair) {
-  const query=new URLSearchParams({pair:symbols[pair]});
+  const query=new URLSearchParams({pair,assetVersion:"1"});
   if(endpoint==="OHLC")query.set("interval","1");
   const response=await fetch("https://api.kraken.com/0/public/"+endpoint+"?"+query,{cache:"no-store",signal:AbortSignal.timeout(9000)});
   if(!response.ok)throw new Error("Mercado no disponible");
@@ -19,7 +19,7 @@ export async function GET(request:Request) {
   const store=await cookies();
   if(!verifySessionToken(store.get(SESSION_COOKIE)?.value))return NextResponse.json({error:"Sesión caducada."},{status:401});
   const pair=new URL(request.url).searchParams.get("pair") as Pair;
-  if(!PAIRS.includes(pair))return NextResponse.json({error:"Par no válido."},{status:400});
+  if(!isPair(pair))return NextResponse.json({error:"Par no válido."},{status:400});
   try {
     const [raw,ticker]=await Promise.all([getKraken("OHLC",pair),getKraken("Ticker",pair)]);
     if(!Array.isArray(raw) || !ticker || typeof ticker!=="object")throw new Error("Datos incompletos");

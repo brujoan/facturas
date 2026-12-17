@@ -1,13 +1,16 @@
 /** Paper-trading engine. No broker credentials, orders or real-money execution. */
 export const PAIRS = ["BTC/EUR", "ETH/EUR", "SOL/EUR"] as const;
-export type Pair = typeof PAIRS[number];
+export type Pair = `${string}/EUR`;
+export const isPair=(p:unknown):p is Pair => typeof p==="string" && /^[A-Z0-9]{2,20}\/EUR$/.test(p);
 export type Candle = { time: number; open: number; high: number; low: number; close: number; volume: number };
 export type Market = { pair: Pair; candles: Candle[]; bid: number; ask: number; updatedAt: number };
 export type Settings = {
+  marketMode: "auto"|"single"; scanLimit:number; dailyTargetPct:number;
   pair: Pair; capital: number; orderSize: number; feePct: number; slippagePct: number;
   historicalSpreadPct: number; horizon: number; threshold: number; stopLossPct: number; takeProfitPct: number; maxLossPct: number;
 };
 export const DEFAULT_SETTINGS: Settings = {
+  marketMode:"auto",scanLimit:8,dailyTargetPct:20,
   pair: "BTC/EUR", capital: 100, orderSize: 20, feePct: 0.8, slippagePct: 0.05,
   historicalSpreadPct: 0.1, horizon: 5, threshold: 60, stopLossPct: 2.5, takeProfitPct: 2, maxLossPct: 5
 };
@@ -16,7 +19,8 @@ export const bounded = (n: unknown, fallback: number, min: number, max: number) 
 export function normalizeSettings(s?: Partial<Settings>): Settings {
   const capital = bounded(s?.capital, 100, 10, 10000);
   return {
-    pair: PAIRS.includes(s?.pair as Pair) ? s!.pair! : DEFAULT_SETTINGS.pair,
+    marketMode:s?.marketMode==="single"?"single":"auto",scanLimit:Math.round(bounded(s?.scanLimit,8,3,12)),dailyTargetPct:bounded(s?.dailyTargetPct,20,1,100),
+    pair: isPair(s?.pair) ? s!.pair! : DEFAULT_SETTINGS.pair,
     capital, orderSize: bounded(s?.orderSize, Math.min(20, capital), 5, capital),
     feePct: bounded(s?.feePct, 0.8, 0, 3), slippagePct: bounded(s?.slippagePct, .05, 0, 2),
     historicalSpreadPct: bounded(s?.historicalSpreadPct, .1, 0, 3),
@@ -104,7 +108,7 @@ export function generateSignal(c: Candle[], s: Settings): Signal {
   return { probability:predict(model,features(c,c.length-1)), samples:rows.length,
     positiveRate:mean(rows.map(r=>r.y)), trainedThrough };
 }
-export type Position = { pair: Pair; entryAt: number; entry: number; quantity: number; budget: number; entryFee: number; probability: number };
+export type Position = { pair: Pair; entryAt: number; entry: number; quantity: number; budget: number; entryFee: number; probability: number; horizonMinutes?:number };
 export type Trade = Position & { exitAt: number; exit: number; exitFee: number; pnl: number; reason: string };
 export type EquityPoint = { time: number; value: number };
 export type Paper = {
@@ -125,7 +129,7 @@ function buy(p: Paper, ask: number, at: number, probability: number, s:Settings)
   const entry=entryPrice(ask,s);
   const notional=budget/(1+fee(s));
   const entryFee=budget-notional;
-  return {...p,cash:p.cash-budget,position:{pair:s.pair,entryAt:at,entry,quantity:notional/entry,budget,entryFee,probability},
+  return {...p,cash:p.cash-budget,position:{pair:s.pair,entryAt:at,entry,quantity:notional/entry,budget,entryFee,probability,horizonMinutes:s.horizon},
     totalFees:p.totalFees+entryFee};
 }
 export function closePaper(p: Paper,bid:number,at:number,s:Settings,reason:string):Paper {
@@ -149,12 +153,12 @@ function evaluateExit(p:Paper,bid:number,at:number,s:Settings):string|null {
   const netReturn=(pos.quantity*exitPrice(bid,s)*(1-fee(s))/pos.budget-1)*100;
   if(netReturn<=-s.stopLossPct) return "Stop loss";
   if(netReturn>=s.takeProfitPct) return "Take profit";
-  if(at-pos.entryAt>=s.horizon*60000) return "Tiempo máximo";
+  if(at-pos.entryAt>=(pos.horizonMinutes??s.horizon)*60000) return "Tiempo máximo";
   return null;
 }
 /** Uses only a fresh observed bid/ask; never simulates fills retroactively on reconnect. */
-export function paperTick(p:Paper,market:Market,signal:Signal,s:Settings,allowEntry=true):Paper {
-  if(market.pair!==s.pair || !(market.bid>0) || market.ask<market.bid || !market.candles.length) return p;
+export function paperTick(p:Paper,market:Market,signal:Signal,s:Settings,allowEntry=true,explore=false):Paper {
+  if((p.position&&p.position.pair!==market.pair) || market.pair!==s.pair || !(market.bid>0) || market.ask<market.bid || !market.candles.length) return p;
   const at=market.updatedAt;
   const candle=market.candles[market.candles.length-1].time;
   const newCandle=candle>p.lastCandle;
@@ -166,7 +170,7 @@ export function paperTick(p:Paper,market:Market,signal:Signal,s:Settings,allowEn
   } else if (next.position){
     const reason=evaluateExit(next,market.bid,at,s);
     if(reason) next=closePaper(next,market.bid,at,s,reason);
-  } else if(allowEntry && !next.halt && newCandle && signal.probability!==null && signal.probability>=s.threshold/100){
+  } else if(allowEntry && !next.halt && newCandle && signal.probability!==null && (explore||signal.probability>=s.threshold/100)){
     // Avoid entering on a very wide book or an already-obsolete candle.
     const actualSpread=(market.ask-market.bid)/((market.ask+market.bid)/2)*100;
     if(actualSpread<=Math.max(.15,s.historicalSpreadPct*2) && at-candle<=180000){
@@ -200,3 +204,41 @@ export function runBacktest(c:Candle[],s:Settings):Backtest|null {
   const finalSell=exitPrice(last.close*(1-spread(s)),s)*(1-fee(s));
   return {paper:p,from:c[start].time,to:last.time+60000,tested:c.length-start,predictions,correct,baseline:s.capital*(finalSell/initialBuy-1)};
 }
+
+
+// Comparable return forecasts from historical neighborhoods. No future observations
+// enter the current features or completed training labels.
+export type Forecast={pair:Pair;horizon:number;grossPct:number;netPct:number;probabilityUp:number;probabilityNet:number;samples:number;trainedThrough:number;spreadPct:number;volumeEur:number;bid:number;ask:number;updatedAt:number};
+export type Quote={pair:Pair;bid:number;ask:number;updatedAt:number};
+export type UniverseAsset={pair:Pair;symbol:string;volumeEur:number;spreadPct:number;minEur:number};
+export type Reference={pair:Pair;entryAt:number;entry:number;quantity:number;value:number;updatedAt:number};
+export type Daily={day:string;main:number;explore:number;reference:number|null};
+export type Lab={universeCount:number;eligibleCount:number;shortlist:UniverseAsset[];broadAt:number;scanAt:number;forecasts:Forecast[];quotes:Record<string,Quote>;exploration:Paper;reference:Reference|null;daily:Daily|null;scanErrors:number};
+export function forecastMarket(m:Market,s:Settings,volumeEur=0):Forecast|null {
+ const c=m.candles, through=c.at(-1)?.time??0, current=features(c,c.length-1);
+ if(!current||c.length<150||m.updatedAt-through>180000)return null;
+ const h=s.horizon;
+ const rows:{x:number[];r:number}[]=[];
+ for(let i=20;i+h+1<c.length;i++){
+  const end=i+h+1,x=features(c,i);
+  if(x&&c[end].time-c[i].time===(h+1)*60000&&c[i+1].open>0)rows.push({x,r:c[end].open/c[i+1].open-1});
+ }
+ if(rows.length<100)return null;
+ const center=current.map((_,j)=>mean(rows.map(r=>r.x[j])));
+ const scale=center.map((a,j)=>Math.max(1e-8,Math.sqrt(mean(rows.map(r=>(r.x[j]-a)**2)))));
+ const neighbors=rows.map(r=>({...r,d:sum(r.x.map((v,j)=>Math.min(36,((v-current[j])/scale[j])**2)))}))
+  .sort((a,b)=>a.d-b.d).slice(0,40);
+ const factor=exitPrice(m.bid,s)*(1-fee(s))/(entryPrice(m.ask,s)*(1+fee(s)));
+ const w=neighbors.map(r=>1/(.5+Math.sqrt(r.d))), total=sum(w);
+ const expected=(fn:(r:number)=>number)=>sum(neighbors.map((r,i)=>w[i]*fn(r.r)))/total;
+ return {pair:m.pair,horizon:h,grossPct:expected(r=>r)*100,netPct:expected(r=>(1+r)*factor-1)*100,
+  probabilityUp:expected(r=>r>0?1:0),probabilityNet:expected(r=>(1+r)*factor>1?1:0),samples:rows.length,
+  trainedThrough:through,spreadPct:(m.ask-m.bid)/((m.ask+m.bid)/2)*100,volumeEur,bid:m.bid,ask:m.ask,updatedAt:m.updatedAt};
+}
+export function rankForecasts(f:Forecast[]):Forecast[]{return [...f].sort((a,b)=>b.netPct-a.netPct||b.probabilityNet-a.probabilityNet||a.pair.localeCompare(b.pair));}
+export function paperValue(p:Paper):number{return p.position?p.equity.at(-1)?.value??p.cash+p.position.budget:p.cash;}
+export function referenceTick(ref:Reference|null,q:Quote,s:Settings):Reference{
+ if(!ref){const entry=entryPrice(q.ask,s),quantity=s.capital/(1+fee(s))/entry;ref={pair:q.pair,entryAt:q.updatedAt,entry,quantity,value:s.capital,updatedAt:q.updatedAt};}
+ return ref.pair===q.pair?{...ref,value:ref.quantity*exitPrice(q.bid,s)*(1-fee(s)),updatedAt:q.updatedAt}:ref;
+}
+export function madridDay(at:number){return new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Madrid",year:"numeric",month:"2-digit",day:"2-digit"}).format(at);}

@@ -63,3 +63,6 @@ La aplicación es una herramienta de control. Los cálculos dependen de los dato
 - Las pruebas de CI verifican que el motor desplegado en Supabase es idéntico al motor del backtest. El cron no implica garantía de disponibilidad continua: depende de Supabase, la conexión y Kraken.
 - Documentación de mercado: https://docs.kraken.com/api-reference/market-data/get-ohlc-data y https://docs.kraken.com/api-reference/market-data/get-ticker-information .
 - Pruebas deterministas del motor: `node --experimental-strip-types scripts/trading-check.mjs`.
+
+### Trading 0.22 — mercado multi-activo
+Laboratorio virtual: descubre pares spot EUR online elegibles en España cada 10 min (volumen diario estimado >= 100.000 €, spread y mínimos de orden), analiza hasta 8 (configurable) cada minuto y consulta cotizaciones cada 15 s. Estima retornos con 40 vecinos históricos; ordena por retorno neto esperado. Cuenta principal: retorno neto positivo y umbral; exploración: mejor retorno bruto previsto, incluso con retorno neto negativo; referencia: compra y mantiene el activo más líquido de la lista inicial. Las tres cuentas son independientes, no dinero real. El objetivo diario es solo una métrica. No se ha validado rentabilidad del escáner con backtesting multi-activo. Aplicar `supabase/trading-market-lab.sql` antes de desplegar la función actualizada.
