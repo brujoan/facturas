@@ -8,6 +8,7 @@ import "./TradingPanel.css";
 const KEY="facturas.trading.paper.v1";
 const POLL=15000;
 const euro=(n:number)=>n.toLocaleString("es-ES",{style:"currency",currency:"EUR"});
+const price=(n:number)=>n.toLocaleString("es-ES",{style:"currency",currency:"EUR",minimumFractionDigits:n===0||n>=1?2:Math.min(14,Math.max(4,Math.ceil(-Math.log10(n))+3)),maximumFractionDigits:n===0||n>=1?2:Math.min(14,Math.max(4,Math.ceil(-Math.log10(n))+3))});
 const pct=(n:number)=>n.toLocaleString("es-ES",{maximumFractionDigits:2,minimumFractionDigits:2})+" %";
 const stamp=(n:number)=>new Date(n).toLocaleString("es-ES",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
 const signed=(n:number)=> (n>0?"+":"")+euro(n);
@@ -17,17 +18,17 @@ type CloudState={settings:Settings;paper:Paper;running:boolean;generation:string
   lastTickAt:number|null;lastSuccessAt:number|null;workerError:string|null;tickCount:number;updatedAt:string};
 type CloudAction="start"|"pause"|"close"|"reset";
 
-function Chart({values,label,color="#087d67",money=true}:{values:number[];label:string;color?:string;money?:boolean}){
+function Chart({values,label,color="#087d67",money=true,priceChart=false}:{values:number[];label:string;color?:string;money?:boolean;priceChart?:boolean}){
   const [hover,setHover]=useState<number|null>(null);
   if(values.length<2)return <div className="tr-chart-empty">Aún no hay suficientes datos para mostrar el gráfico.</div>;
-  const w=680,h=185,left=70,right=14,top=12,bottom=18,span=w-left-right;
-  const min=Math.min(...values),max=Math.max(...values),pad=Math.max((max-min)*.12,Math.abs(max)*.0001,.001);
+  const w=680,h=185,left=priceChart?112:70,right=14,top=12,bottom=18,span=w-left-right;
+  const min=Math.min(...values),max=Math.max(...values),pad=Math.max((max-min)*.12,Math.abs(max)*.0001,priceChart?1e-14:.001);
   const low=min-pad,high=max+pad;
   const y=(v:number)=>top+(high-v)/(high-low)*(h-top-bottom);
   const x=(i:number)=>left+i/(values.length-1)*span;
   const line=values.map((v,i)=>`${i?"L":"M"}${x(i)} ${y(v)}`).join(" ");
   const active=Math.min(hover??values.length-1,values.length-1);
-  const format=(v:number)=>money?euro(v):v.toFixed(2);
+  const format=(v:number)=>priceChart?price(Math.max(0,v)):money?euro(v):v.toFixed(2);
   return <div className="tr-chart">
     <div className="tr-chart-value"><b>{format(values[active])}</b><span>{hover===null?"Último valor":"Valor seleccionado"}</span></div>
     <svg viewBox={`0 0 ${w} ${h}`} role="img" aria-label={label}
@@ -49,8 +50,8 @@ function TradeTable({trades,fmt}:{trades:Trade[];fmt:(v:number)=>string}){
     <th>Par</th><th>Entrada</th><th>Salida</th><th className="right">Importe</th><th className="right">Comisiones</th><th className="right">Resultado</th><th>Salida</th>
   </tr></thead><tbody>{[...trades].reverse().map((t,i)=><tr key={t.entryAt+"-"+i}>
     <td><b>{t.pair}</b><small>{pct(t.probability*100)} prob. neta</small></td>
-    <td>{stamp(t.entryAt)}<small>{euro(t.entry)}</small></td>
-    <td>{stamp(t.exitAt)}<small>{euro(t.exit)}</small></td>
+    <td>{stamp(t.entryAt)}<small>{price(t.entry)}</small></td>
+    <td>{stamp(t.exitAt)}<small>{price(t.exit)}</small></td>
     <td className="right">{fmt(t.budget)}</td><td className="right">{fmt(t.entryFee+t.exitFee)}</td>
     <td className={`right ${tone(t.pnl)}`}><b>{fmt(t.pnl)}</b></td><td>{t.reason}</td>
   </tr>)}</tbody></table></div>:<div className="tr-empty">No hay operaciones cerradas. No hay salidas registradas todavía.</div>;
@@ -161,9 +162,9 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
   const quote=serverQuote&&(!safeMarket||serverQuote.updatedAt>=safeMarket.updatedAt)?serverQuote:safeMarket;
   const positionQuote=paper?.position?lab?.quotes[paper.position.pair]??(cloud?.quote?.pair===paper.position.pair?cloud.quote:null):null;
   const positionFresh=Boolean(positionQuote&&Date.now()-positionQuote.updatedAt<60000);
-  const fresh=Boolean(quote&&Date.now()-quote.updatedAt<60000);
+  
   const status=paper?.halt&&lab?.exploration.halt?"Ambas estrategias bloqueadas":running?(cloudError?"Estado remoto sin confirmar":!workerFresh?"Esperando latido del servidor":cloud?.workerError?"Sin cotización · esperando":"Activo 24/7"):"Pausado en servidor";
-  const modelLabel=signal?.probability===null?"Datos insuficientes":signal?.probability===undefined?"Sin modelo":!running?"Última señal · bot pausado":!workerFresh||cloud?.workerError?"Sin cotización reciente":signal.probability>=settings.threshold/100?"Señal de entrada":"Esperar";
+  const modelLabel=signal?.probability===null?"Datos insuficientes":signal?.probability===undefined?"Sin modelo":!running?"Última señal · bot pausado":!workerFresh||cloud?.workerError?"Sin cotización reciente":signal.probability>=settings.threshold/100&&(lab?.forecasts[0]?.netPct??-1)>0?"Candidata a entrada":"Esperar";
   function apply(reset=false){
     if(running||!paper||pending)return;
     const next=reset?settings:normalizeSettings(settingsDraft);
@@ -224,12 +225,12 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
       </div>
       <div className="tr-main-grid">
         <article className="panel tr-market"><div className="tr-section-head"><div><h2>{pair??settings.pair}</h2><p className="muted">Últimas dos horas · velas completas de 1 minuto</p></div><span className="tr-quote-state">{safeMarket?`Kraken · ${stamp(safeMarket.updatedAt)}`:"Sin cotización"}</span></div>
-          <Chart values={latest.map(c=>c.close)} label={`Precio de ${pair}`} color="#344c69"/>
-          <div className="tr-quote"><div><span>Compra (ask)</span><b>{quote?euro(quote.ask):"—"}</b></div><div><span>Venta (bid)</span><b>{quote?euro(quote.bid):"—"}</b></div><div><span>Diferencial</span><b>{quote?pct((quote.ask-quote.bid)/((quote.ask+quote.bid)/2)*100):"—"}</b></div></div></article>
+          <Chart values={latest.map(c=>c.close)} label={`Precio de ${pair}`} color="#344c69" priceChart/>
+          <div className="tr-quote"><div><span>Compra (ask)</span><b>{quote?price(quote.ask):"—"}</b></div><div><span>Venta (bid)</span><b>{quote?price(quote.bid):"—"}</b></div><div><span>Diferencial</span><b>{quote?pct((quote.ask-quote.bid)/((quote.ask+quote.bid)/2)*100):"—"}</b></div></div></article>
         <article className="panel tr-model"><h2>Motor predictivo</h2><p className="muted">Vecinos históricos · horizonte de {settings.horizon} min</p>
           <div className="tr-signal"><span className="tr-label">Probabilidad estimada de subida neta</span><strong>{signal?.probability!=null?pct(signal.probability*100):"—"}</strong>
             <div className="tr-gauge"><div style={{width:`${(signal?.probability??0)*100}%`}}/><i style={{left:`${settings.threshold}%`}}/></div><small>Umbral de entrada: {settings.threshold} %</small></div>
-          <div className="tr-decision"><b>{modelLabel}</b><span>{signal?.probability===null?"La muestra reciente no contiene suficientes ejemplos de ambas clases tras costes.":signal?.probability===undefined?"Esperando cotizaciones.":"Estimación estadística no calibrada; no garantiza la operación."}</span></div>
+          <div className="tr-decision"><b>{modelLabel}</b><span>{signal?.probability===null?"No hay una previsión válida reciente.":signal?.probability===undefined?"Esperando cotizaciones.":"Estimación estadística no calibrada; una señal necesita expectativa neta positiva."}</span></div>
           <div className="tr-model-facts"><span>Muestras de entrenamiento<b>{signal?.samples??"—"}</b></span><span>Prob. subida bruta estimada<b>{signal?pct(signal.positiveRate*100):"—"}</b></span><span>Último entrenamiento<b>{signal?.trainedThrough?stamp(signal.trainedThrough):"—"}</b></span></div></article>
       </div>
       <div className="tr-main-grid tr-lower">
@@ -239,7 +240,7 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
         </article>
         <article className="panel"><h2>Posición abierta</h2>{paper.position?<div className="tr-position">
           <div><b>{paper.position.pair}</b><span className="tr-long">COMPRA SPOT</span></div>
-          <dl><dt>Entrada</dt><dd>{stamp(paper.position.entryAt)}</dd><dt>Precio ejecutado</dt><dd>{euro(paper.position.entry)}</dd><dt>Capital</dt><dd>{fmt(paper.position.budget)}</dd><dt>Resultado estimado</dt><dd className={amountsVisible?tone(portfolioValue-paper.cash-paper.position.budget):""}>{fmtSigned(portfolioValue-paper.cash-paper.position.budget)}</dd><dt>Salida por tiempo</dt><dd>{stamp(paper.position.entryAt+(paper.position.horizonMinutes??settings.horizon)*60000)}</dd></dl>
+          <dl><dt>Entrada</dt><dd>{stamp(paper.position.entryAt)}</dd><dt>Precio ejecutado</dt><dd>{price(paper.position.entry)}</dd><dt>Capital</dt><dd>{fmt(paper.position.budget)}</dd><dt>Resultado estimado</dt><dd className={amountsVisible?tone(portfolioValue-paper.cash-paper.position.budget):""}>{fmtSigned(portfolioValue-paper.cash-paper.position.budget)}</dd><dt>Salida por tiempo</dt><dd>{stamp(paper.position.entryAt+(paper.position.horizonMinutes??settings.horizon)*60000)}</dd></dl>
           </div>:<div className="tr-empty tr-position-empty">Sin posición abierta.<br/>El bot puede mantener como máximo una compra virtual.</div>}
           <small className="muted">Stop loss neto {pct(settings.stopLossPct)} · Take profit neto {pct(settings.takeProfitPct)}.</small></article>
       </div>
