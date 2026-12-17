@@ -13,6 +13,7 @@ Gestor privado de facturación creado con Next.js.
 - Observaciones internas, PDF mediante impresión y copias JSON.
 - Panel de trimestrales y gastos.
 - Sincronización Mac/iPhone con Supabase, copia local y snapshots de historial.
+- Laboratorio Trading IA: simulación spot con cotizaciones públicas de Kraken, aprendizaje automático, backtest cronológico y exportación CSV.
 - Resolución de conflictos por `updatedAt`, tombstones de borrado y revisión atómica del estado.
 
 ## Seguridad de datos
@@ -49,3 +50,13 @@ Los Preview deployments de Vercel **no tienen acceso al Supabase de producción*
 ## Nota fiscal
 
 La aplicación es una herramienta de control. Los cálculos dependen de los datos introducidos y no sustituyen la autoliquidación ni el criterio de la AEAT/asesoría.
+
+## Laboratorio Trading IA (experimental)
+
+- Disponible en el menú lateral, separado de Facturas y Cuentas; no modifica Supabase ni utiliza credenciales de un bróker. La API de mercado exige la sesión de Facturas y acepta solo los tres pares permitidos.
+- Capital inicial virtual de 100 €, editable; una sola posición spot, tarifas y deslizamiento configurables, cierre temporal, stop/take profit netos y bloqueo por pérdida máxima sobre el capital inicial.
+- La regresión logística se ajusta a retornos, volatilidad, momentum, volumen y rango de velas de un minuto completas. Se descartan modelos sin muestras de ambas clases. La probabilidad es una estimación no calibrada.
+- El backtest separa el último tramo de la muestra y reentrena cada 60 velas, incluyendo solo etiquetas ya observadas. Kraken OHLC ofrece un historial reciente limitado (unas 12 horas); no equivale a validación de una estrategia.
+- La cuenta y el historial de simulación se guardan **solo en el navegador**. La automatización consulta cada 15 s mientras la pestaña esté visible; se detiene al cerrar/recargar. No se simulan transacciones durante huecos de conexión ni se ejecutan órdenes reales. No es un servicio 24/7.
+- Documentación de mercado: https://docs.kraken.com/api-reference/market-data/get-ohlc-data y https://docs.kraken.com/api-reference/market-data/get-ticker-information .
+- Pruebas deterministas del motor: `node --experimental-strip-types scripts/trading-check.mjs`.

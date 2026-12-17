@@ -6,9 +6,10 @@ import FinancePanel from "@/components/FinancePanel";
 import PersonalFinancePanel from "@/components/PersonalFinancePanel";
 import AgendaPanel from "@/components/AgendaPanel";
 import ChallengesPanel from "@/components/ChallengesPanel";
+import TradingPanel from "@/components/TradingPanel";
 import { buildInvoicePdf } from "@/lib/invoicePdf";
 
-type Tab = "facturas" | "nueva" | "clientes" | "finanzas" | "fiscal" | "config" | "cuentas" | "agenda" | "retos";
+type Tab = "facturas" | "nueva" | "clientes" | "finanzas" | "fiscal" | "config" | "cuentas" | "agenda" | "retos" | "trading";
 type BillingPeriod = "month" | "year" | "total";
 type BillingCalendarView = "month" | "three" | "year";
 type BillingCompareMode = "month" | "year" | "range";
@@ -2029,6 +2030,9 @@ export default function InvoiceApp({ version, deployment }: InvoiceAppProps) {
               <button className={tab === "cuentas" ? "active" : ""} onClick={() => setTab("cuentas")}>
                 <span>◉</span> Cuentas
               </button>
+              <button className={tab === "trading" ? "active" : ""} onClick={() => setTab("trading")}>
+                <span>↗</span> Trading IA
+              </button>
               <button className={tab === "agenda" ? "active" : ""} onClick={() => setTab("agenda")}>
                 <span>▣</span> Agenda
               </button>
@@ -3119,6 +3123,10 @@ export default function InvoiceApp({ version, deployment }: InvoiceAppProps) {
               onToggleAmounts={() => setBillingVisible((visible) => !visible)}
             />
           )}
+
+          <div hidden={tab !== "trading"} className="trading-root">
+            <TradingPanel active={tab === "trading"} amountsVisible={billingVisible} onToggleAmounts={() => setBillingVisible((visible) => !visible)} />
+          </div>
 
           {tab === "agenda" && <AgendaPanel amountsVisible={billingVisible} />}
 
