@@ -87,6 +87,8 @@ try{
  assert.equal(state.lab.forecasts.length,4);
  assert.ok(state.lab.exploration.position,"Exploration opens with real model estimate even when net forecast is insufficient");
  assert.ok(state.lab.reference);
+ assert.ok(state.lab.rotation.paper.position);
+ assert.equal(state.lab.rotation.paper.position.budget,5);
  assert.equal(state.paper.initial,100);
  assert.equal(state.lab.exploration.initial,100);
  const opened=state.lab.exploration.position;
@@ -94,6 +96,8 @@ try{
  assert.equal((await action("close")).status,200);
  assert.equal(state.lab.exploration.position,null);
  assert.equal(state.lab.exploration.closedCount,1);
+ assert.equal(state.lab.rotation.paper.position,null);
+ assert.equal(state.lab.rotation.paper.closedCount,1);
  assert.equal(state.lab.exploration.trades[0].pair,opened.pair);
  assert.equal(state.running,false);
  console.log("Trading cloud worker checks OK");

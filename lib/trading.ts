@@ -157,13 +157,13 @@ function evaluateExit(p:Paper,bid:number,at:number,s:Settings):string|null {
   return null;
 }
 /** Uses only a fresh observed bid/ask; never simulates fills retroactively on reconnect. */
-export function paperTick(p:Paper,market:Market,signal:Signal,s:Settings,allowEntry=true,explore=false):Paper {
+export function paperTick(p:Paper,market:Market,signal:Signal,s:Settings,allowEntry=true,explore=false,riskFloor=p.initial*(1-s.maxLossPct/100)):Paper {
   if((p.position&&p.position.pair!==market.pair) || market.pair!==s.pair || !(market.bid>0) || market.ask<market.bid || !market.candles.length) return p;
   const at=market.updatedAt;
   const candle=market.candles[market.candles.length-1].time;
   const newCandle=candle>p.lastCandle;
   let next={...p,lastCandle:Math.max(candle,p.lastCandle)};
-  const reachedLimit=liquidationValue(next,market.bid,s)<=p.initial*(1-s.maxLossPct/100);
+  const reachedLimit=liquidationValue(next,market.bid,s)<=riskFloor;
   if(reachedLimit){
     next=closePaper(next,market.bid,at,s,"Límite de pérdida");
     next={...next,halt:"Límite de pérdida alcanzado"};
@@ -213,7 +213,8 @@ export type Quote={pair:Pair;bid:number;ask:number;updatedAt:number};
 export type UniverseAsset={pair:Pair;symbol:string;volumeEur:number;spreadPct:number;minEur:number};
 export type Reference={pair:Pair;entryAt:number;entry:number;quantity:number;value:number;updatedAt:number};
 export type Daily={day:string;main:number;explore:number;reference:number|null};
-export type Lab={universeCount:number;eligibleCount:number;shortlist:UniverseAsset[];broadAt:number;scanAt:number;forecasts:Forecast[];quotes:Record<string,Quote>;exploration:Paper;reference:Reference|null;daily:Daily|null;scanErrors:number};
+export type Rotation={paper:Paper;startedAt:number;day:string;dayOpening:number};
+export type Lab={rotation?:Rotation;universeCount:number;eligibleCount:number;shortlist:UniverseAsset[];broadAt:number;scanAt:number;forecasts:Forecast[];quotes:Record<string,Quote>;exploration:Paper;reference:Reference|null;daily:Daily|null;scanErrors:number};
 export function forecastMarket(m:Market,s:Settings,volumeEur=0):Forecast|null {
  const c=m.candles, through=c.at(-1)?.time??0, current=features(c,c.length-1);
  if(!current||c.length<150||m.updatedAt-through>180000)return null;
@@ -242,3 +243,27 @@ export function referenceTick(ref:Reference|null,q:Quote,s:Settings):Reference{
  return ref.pair===q.pair?{...ref,value:ref.quantity*exitPrice(q.bid,s)*(1-fee(s)),updatedAt:q.updatedAt}:ref;
 }
 export function madridDay(at:number){return new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Madrid",year:"numeric",month:"2-digit",day:"2-digit"}).format(at);}
+
+// Independent continuous paper-only experiment. Never replenish or overwrite a prior account.
+export const ROTATION_DAY_HALT="Pausa por pérdida diaria · reanuda mañana";
+export const ROTATION_TOTAL_HALT="Límite acumulado de pérdida alcanzado";
+export const ROTATION_CASH_HALT="Capital virtual insuficiente";
+export function prepareRotation(previous:Rotation|undefined,s:Settings,now:number):Rotation{
+ const day=madridDay(now);
+ if(!previous)return {paper:newPaper(s.capital),startedAt:now,day,dayOpening:s.capital};
+ if(previous.day===day)return previous;
+ return {...previous,day,dayOpening:paperValue(previous.paper),paper:{...previous.paper,halt:previous.paper.halt===ROTATION_DAY_HALT?null:previous.paper.halt}};
+}
+export function rotationBudget(p:Paper,s:Settings):number{
+ return Math.min(p.cash,s.orderSize,Math.max(5,Math.min(10,paperValue(p)*.05)));
+}
+export function rotationFloor(r:Rotation,s:Settings):number{
+ return Math.max(r.paper.initial*.5,r.dayOpening*(1-s.maxLossPct/100));
+}
+export function rotationFinish(r:Rotation,p:Paper,s:Settings):Rotation{
+ const value=paperValue(p);
+ if(value<=p.initial*.5)p={...p,halt:ROTATION_TOTAL_HALT};
+ else if(!p.position&&p.cash<5)p={...p,halt:ROTATION_CASH_HALT};
+ else if(value<=rotationFloor(r,s)&&!p.position)p={...p,halt:ROTATION_DAY_HALT};
+ return {...r,paper:p};
+}

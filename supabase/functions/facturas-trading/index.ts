@@ -1,4 +1,4 @@
-import {isPair,normalizeSettings,newPaper,forecastMarket,rankForecasts,paperTick,closePaper,paperValue,referenceTick,madridDay,
+import {isPair,normalizeSettings,newPaper,forecastMarket,rankForecasts,paperTick,closePaper,paperValue,referenceTick,madridDay,prepareRotation,rotationBudget,rotationFloor,rotationFinish,
   type Settings,type Paper,type Market,type Pair,type Candle,type Signal,type Lab,type Quote,type Forecast,type UniverseAsset} from "./engine.ts";
 
 // Same dedicated public verification key used by the existing signed Facturas server bridge.
@@ -133,13 +133,13 @@ function compactEquity(paper:Paper):Paper{
 }
 function freshLab(s:Settings):Lab{return {universeCount:0,eligibleCount:0,shortlist:[],broadAt:0,scanAt:0,forecasts:[],quotes:{},exploration:newPaper(s.capital),reference:null,daily:null,scanErrors:0};}
 const emptySignal:Signal={probability:null,samples:0,positiveRate:0,trainedThrough:null};
-function advance(p:Paper,q:Quote|undefined,f:Forecast|undefined,s:Settings,explore=false):Paper{
+function advance(p:Paper,q:Quote|undefined,f:Forecast|undefined,s:Settings,explore=false,riskFloor?:number):Paper{
  if(!q)return p;
  const chosen={...s,pair:q.pair,horizon:f?.horizon??s.horizon};
  const sig:Signal=f?{probability:f.probabilityNet,samples:f.samples,positiveRate:f.probabilityUp,trainedThrough:f.trainedThrough}:emptySignal;
  const candle=f?.trainedThrough??Math.floor(q.updatedAt/60000)*60000-60000;
  const market:Market={...q,candles:[{time:candle,open:q.bid,high:q.bid,low:q.bid,close:q.bid,volume:0}]};
- return compactEquity(paperTick(p,market,sig,chosen,Boolean(f),explore));
+ return compactEquity(paperTick(p,market,sig,chosen,Boolean(f),explore,riskFloor));
 }
 async function tick(){
  const current=await readState();
@@ -148,13 +148,14 @@ async function tick(){
  if(current.last_tick_ms!==null&&now-current.last_tick_ms<10000)return {ok:true,reason:"recent"};
  const settings=normalizeSettings(current.settings);
  let lab:Lab=current.lab??freshLab(settings);
+  const rotation=prepareRotation(lab.rotation,settings,now);
  const daily=lab.daily?.day===madridDay(now)?lab.daily:{day:madridDay(now),main:paperValue(current.paper),explore:paperValue(lab.exploration),reference:lab.reference?.value??null};
  try{
   if(!lab.shortlist.length||now-lab.broadAt>600000){
    try{lab={...lab,...await discover(settings),broadAt:now};}catch(e){if(!lab.shortlist.length)throw e;}
   }
   const assets=[...lab.shortlist];
-  for(const pair of [current.paper.position?.pair,lab.exploration.position?.pair,lab.reference?.pair]){
+  for(const pair of [current.paper.position?.pair,lab.exploration.position?.pair,rotation.paper.position?.pair,lab.reference?.pair]){
    if(pair&&!assets.some(a=>a.pair===pair)){
     // Retrieve the exact quote separately, avoiding a symbol mismatch in a batch.
     try{const data=await kraken("Ticker",{pair:symbol(pair)});const q=parseQuote(pair,Object.values(data)[0]);
@@ -179,8 +180,17 @@ async function tick(){
   const best=freshForecasts.find(f=>f.netPct>0&&f.probabilityNet>=settings.threshold/100);
   const explore=[...freshForecasts].sort((a,b)=>b.grossPct-a.grossPct||b.probabilityUp-a.probabilityUp)[0];
   const get=(pair:Pair|undefined)=>pair&&isFresh(quotes[pair])?quotes[pair]:undefined;
-  const paper=advance(current.paper,get(current.paper.position?.pair??best?.pair),current.paper.position?undefined:best,settings);
-  const exploration=advance(lab.exploration,get(lab.exploration.position?.pair??explore?.pair),lab.exploration.position?undefined:explore,settings,true);
+  const fallbackPair=lab.shortlist.find(a=>get(a.pair))?.pair;
+  const paper=advance(current.paper,get(current.paper.position?.pair??best?.pair??fallbackPair),current.paper.position?undefined:best,settings);
+  const exploration=advance(lab.exploration,get(lab.exploration.position?.pair??explore?.pair??fallbackPair),lab.exploration.position?undefined:explore,settings,true);
+  // Sample small real-market paper trades even when the strict model cannot justify entry.
+  // Fees are unchanged; daily pauses retain all P/L and clear only at the next Madrid day.
+  const budget=rotationBudget(rotation.paper,settings);
+  const rotateCandidate=[...freshForecasts].filter(f=>budget>=5&&(lab.shortlist.find(a=>a.pair===f.pair)?.minEur??Infinity)<=budget/(1+settings.feePct/100))
+    .sort((a,b)=>b.grossPct-a.grossPct||b.probabilityUp-a.probabilityUp)[0];
+  const rotated=advance(rotation.paper,get(rotation.paper.position?.pair??rotateCandidate?.pair??fallbackPair),
+    rotation.paper.position||rotation.paper.halt?undefined:rotateCandidate,{...settings,orderSize:budget},true,rotationFloor(rotation,settings));
+  const nextRotation=rotationFinish(rotation,rotated,settings);
   const referencePair=lab.reference?.pair??[...lab.shortlist].sort((a,b)=>b.volumeEur-a.volumeEur)[0]?.pair;
   const referenceQuote=get(referencePair);
   const reference=referenceQuote?referenceTick(lab.reference,referenceQuote,settings):lab.reference;
@@ -188,7 +198,7 @@ async function tick(){
   const display=get(paper.position?.pair??lead?.pair??lab.shortlist[0]?.pair)??current.quote;
   const signal=lead?{probability:lead.probabilityNet,samples:lead.samples,positiveRate:lead.probabilityUp,trainedThrough:lead.trainedThrough}:null;
   // Keep the previous day's closing sampled value as the next opening baseline; the first day starts with the experiment's observed balance.
-  lab={...lab,forecasts:candidates,scanAt,scanErrors,quotes:Object.fromEntries(Object.entries(quotes).filter(([k,q])=>Date.now()-q.updatedAt<120000)),exploration,reference,daily:{...daily,reference:daily.reference??settings.capital}};
+  lab={...lab,rotation:nextRotation,forecasts:candidates,scanAt,scanErrors,quotes:Object.fromEntries(Object.entries(quotes).filter(([k,q])=>Date.now()-q.updatedAt<120000)),exploration,reference,daily:{...daily,reference:daily.reference??settings.capital}};
   const saved=await patchState(current,{settings,paper,lab,quote:display?quoteOf(display):null,signal,last_tick_ms:now,last_success_ms:Date.now(),last_error:null,tick_count:current.tick_count+1});
   return {ok:true,reason:saved?"processed":"conflict"};
  }catch(e){
@@ -206,7 +216,7 @@ async function control(action:Action){
    const s=normalizeSettings(current.settings);
    let patch:Partial<State>;
    if(name==="start"){
-     if(current.paper.halt&&current.lab?.exploration.halt)throw new HttpError(409,"Ambas estrategias alcanzaron su límite de pérdidas.");
+
      if(current.running)return current;
      patch={running:true,last_error:null};
    }else if(name==="pause"){
@@ -218,16 +228,16 @@ async function control(action:Action){
      patch={settings,paper:newPaper(settings.capital),lab:null,generation:crypto.randomUUID(),running:false,quote:null,signal:null,last_tick_ms:null,last_success_ms:null,last_error:null,tick_count:0};
    }else{
      let paper=current.paper,lab=current.lab;
-     const liquidate=async (p:Paper)=>{
+     const liquidate=async (p:Paper,riskFloor=p.initial*(1-s.maxLossPct/100))=>{
       if(!p.position)return p;
       const pair=p.position.pair;
       const t=await kraken("Ticker",{pair:symbol(pair)}),q=parseQuote(pair,Object.values(t)[0]);
       if(!q)throw new Error("No quote");
       const closed=closePaper(p,q.bid,q.updatedAt,s,"Cierre manual");
       return compactEquity({...closed,equity:[...closed.equity,{time:q.updatedAt,value:closed.cash}],
-       halt:closed.cash<=closed.initial*(1-s.maxLossPct/100)?"Límite de pérdida alcanzado":closed.halt});
+       halt:closed.cash<=riskFloor?"Límite de pérdida alcanzado":closed.halt});
      };
-     try{paper=await liquidate(paper);if(lab)lab={...lab,exploration:await liquidate(lab.exploration)};}
+     try{paper=await liquidate(paper);if(lab){lab={...lab,exploration:await liquidate(lab.exploration)};if(lab.rotation){const r=lab.rotation;lab={...lab,rotation:rotationFinish(r,await liquidate(r.paper,rotationFloor(r,s)),s)};}}}
      catch{throw new HttpError(503,"No hay cotización fiable para cerrar todas las posiciones. Puedes pausar primero.");}
      patch={paper,lab,running:false};
    }
