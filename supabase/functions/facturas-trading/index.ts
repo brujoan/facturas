@@ -62,7 +62,12 @@ async function patchState(current:State,patch:Partial<State>):Promise<State|null
  return rows?.[0]??null;
 }
 function publicState(state:State){
- return {settings:normalizeSettings(state.settings),paper:state.paper,lab:state.lab??null,running:state.running,generation:state.generation,revision:state.revision,
+ const l=state.lab;
+ // Internal price buffers and pending observation details stay on the worker.
+ const lab=l?{...l,universe:undefined,screen:l.screen?.map(a=>({...a,points:undefined})),
+  shortlist:l.shortlist.map(a=>({...a,points:undefined})),exploration:{...l.exploration,equity:l.exploration.equity.slice(-1)},
+  observations:l.observations?{...l.observations,latest:l.observations.latest.slice(-12),pendingCount:l.observations.pending.length,pending:[]}:undefined}:null;
+ return {settings:normalizeSettings(state.settings),paper:state.paper,lab,running:state.running,generation:state.generation,revision:state.revision,
   quote:state.quote,signal:state.signal,lastTickAt:state.last_tick_ms,lastSuccessAt:state.last_success_ms,
   workerError:state.last_error,tickCount:state.tick_count,updatedAt:state.updated_at};
 }
@@ -131,7 +136,7 @@ function compactEquity(paper:Paper):Paper{
 function freshLab(s:Settings):Lab{return {universeCount:0,eligibleCount:0,shortlist:[],broadAt:0,scanAt:0,forecasts:[],quotes:{},exploration:newPaper(s.capital),reference:null,daily:null,scanErrors:0};}
 const emptySignal:Signal={probability:null,samples:0,positiveRate:0,trainedThrough:null};
 function advance(p:Paper,q:Quote|undefined,f:Forecast|undefined,s:Settings,explore=false,riskFloor?:number):Paper{
- if(!q)return p;
+ if(!q||p.halt&&!p.position)return p;
  const chosen={...s,pair:q.pair,horizon:f?.horizon??s.horizon};
  const sig:Signal=f?{probability:f.probabilityNet,samples:f.samples,positiveRate:f.probabilityUp,trainedThrough:f.trainedThrough}:emptySignal;
  const candle=f?.trainedThrough??Math.floor(q.updatedAt/60000)*60000-60000;
@@ -175,22 +180,23 @@ async function tick(){
    const qualified=eligibleScreen(screen,settings);
    shortlist=selectMarkets(qualified,analysedAt,settings.scanLimit);
    lab={...lab,eligibleCount:qualified.length,screenAt:now};
-   analysedAt={...analysedAt,...Object.fromEntries(shortlist.map(a=>[a.pair,now]))};
+
    const results=await Promise.allSettled(shortlist.map(async a=>{
     const q=batch[a.pair];if(!q) return null;
     return forecastMarket(await marketData(a.pair,q,a.symbol),settings,a.volumeEur);
    }));
    candidates=rankForecasts(results.flatMap(r=>r.status==="fulfilled"&&r.value?[r.value]:[]));
+   analysedAt={...analysedAt,...Object.fromEntries(candidates.map(a=>[a.pair,now]))};
    scanAt=now;scanErrors=shortlist.length-candidates.length;
   }
   const freshForecasts=scan&&now-lab.broadAt<=600000?candidates.filter(f=>isFresh(quotes[f.pair])&&f.spreadPct<=Math.max(.15,settings.historicalSpreadPct*2)): [];
   const best=freshForecasts.find(f=>f.netPct>0&&f.probabilityNet>=settings.threshold/100);
-  const explore=[...freshForecasts].sort((a,b)=>b.grossPct-a.grossPct||b.probabilityUp-a.probabilityUp)[0];
+  const explore=freshForecasts.filter(f=>f.netPct>0).sort((a,b)=>b.grossPct-a.grossPct||b.probabilityUp-a.probabilityUp)[0];
   const get=(pair:Pair|undefined)=>pair&&isFresh(quotes[pair])?quotes[pair]:undefined;
   const fallbackPair=shortlist.find(a=>get(a.pair))?.pair??Object.values(batch)[0]?.pair;
   const paper=advance(current.paper,get(current.paper.position?.pair??best?.pair??fallbackPair),current.paper.position?undefined:best,settings);
   const exploration=advance(lab.exploration,get(lab.exploration.position?.pair??explore?.pair??fallbackPair),lab.exploration.position?undefined:explore,settings,true);
-  // Sample small real-market paper trades even when the strict model cannot justify entry.
+  // Rotation requires positive expected net return without the predictive account probability threshold.
   // Fees are unchanged; daily pauses retain all P/L and clear only at the next Madrid day.
   const pick=selectRotation(freshForecasts,shortlist,rotation.paper,settings,now);
   const rotateCandidate=pick?.forecast;
@@ -198,6 +204,10 @@ async function tick(){
   const rotated=advance(rotation.paper,get(rotation.paper.position?.pair??rotateCandidate?.pair??fallbackPair),
     rotation.paper.position||rotation.paper.halt?undefined:rotateCandidate,{...settings,orderSize:budget},true,rotationFloor(rotation,settings));
   const nextRotation=rotationFinish(rotation,rotated,settings);
+  const decision=rotated.position?"Posición abierta":nextRotation.paper.halt??(rotation.paper.position?"Posición cerrada. Esperando el próximo análisis.":!scan?lab.decision:
+   now-lab.broadAt>600000?"Esperando actualizar la lista de mercados.":!freshForecasts.length?"Sin cotizaciones aptas para entrar.":
+   !freshForecasts.some(f=>f.netPct>0)?"Ninguna previsión supera los costes.":
+   !pick?"Los candidatos superan el presupuesto o están en pausa.":"Esperando una vela nueva.");
   const rotationSelection=!rotation.paper.position&&rotated.position&&pick?{pair:pick.forecast.pair,budget:rotated.position.budget,netPct:pick.forecast.netPct,grossPct:pick.forecast.grossPct,at:now}:lab.rotationSelection??null;
   const observations=observeForecasts(lab.observations,scan?freshForecasts:[],quotes,Date.now(),settings);
   const referencePair=lab.reference?.pair??[...lab.universe!].sort((a,b)=>b.volumeEur-a.volumeEur)[0]?.pair;
@@ -207,7 +217,7 @@ async function tick(){
   const display=get(paper.position?.pair??lead?.pair??shortlist[0]?.pair)??current.quote;
   const signal=lead?{probability:lead.probabilityNet,samples:lead.samples,positiveRate:lead.probabilityUp,trainedThrough:lead.trainedThrough}:null;
   // Keep the previous day's closing sampled value as the next opening baseline; the first day starts with the experiment's observed balance.
-  lab={...lab,rotation:nextRotation,rotationSelection,screen,shortlist,analysedAt,observations,forecasts:candidates,scanAt,scanErrors,quotes:Object.fromEntries(Object.entries(quotes).filter(([k,q])=>Date.now()-q.updatedAt<120000)),exploration,reference,daily:{...daily,reference:daily.reference??settings.capital}};
+  lab={...lab,decision,rotation:nextRotation,rotationSelection,screen,shortlist,analysedAt,observations,forecasts:candidates,scanAt,scanErrors,quotes:Object.fromEntries(Object.entries(quotes).filter(([k,q])=>Date.now()-q.updatedAt<120000)),exploration,reference,daily:{...daily,reference:daily.reference??settings.capital}};
   const saved=await patchState(current,{settings,paper,lab,quote:display?quoteOf(display):null,signal,last_tick_ms:now,last_success_ms:Date.now(),last_error:null,tick_count:current.tick_count+1});
   return {ok:true,reason:saved?"processed":"conflict"};
  }catch(e){

@@ -80,6 +80,15 @@ try{
  assert.equal((await (await tick()).json()).reason,"conflict");
  assert.equal(state.running,false);
  assert.equal(state.tick_count,0);
+ for(const row of raw)row[1]=row[2]=row[3]=row[4]=100;
+ await action("reset",state.generation,{settings:{...DEFAULT_SETTINGS,marketMode:"auto",capital:100}});
+ await action("start");await tick();
+ assert.equal(state.lab.rotation.paper.position,null);
+ assert.equal(state.lab.exploration.position,null);
+ assert.match(state.lab.decision,/costes/);
+ assert.ok(state.lab.observations.pending.length);
+ await action("pause");
+ raw.forEach((row,i)=>{row[1]=row[2]=row[3]=row[4]=100*Math.pow(1.005,i);});
  await action("reset",state.generation,{settings:{...DEFAULT_SETTINGS,marketMode:"auto",capital:100}});
  await action("start");
  assert.equal((await (await tick()).json()).reason,"processed");
@@ -89,7 +98,7 @@ try{
  assert.equal(state.lab.screen.length,4);
  assert.ok(state.lab.observations.pending.length>0);
  assert.equal(state.lab.observations.total.count,0);
- assert.ok(state.lab.exploration.position,"Exploration opens with real model estimate even when net forecast is insufficient");
+ assert.ok(state.lab.exploration.position,"Positive net fixture opens a paper position");
  assert.ok(state.lab.reference);
  assert.ok(state.lab.rotation.paper.position);
  assert.equal(state.lab.rotation.paper.position.budget,5);
