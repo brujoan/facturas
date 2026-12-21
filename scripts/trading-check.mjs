@@ -88,12 +88,12 @@ const second=selectMarkets(liveScreen,lastScans,4);
 assert.ok(second.some(a=>!priority.some(b=>a.pair===b.pair)),"Coverage slots must rotate");
 const f=(pair,grossPct,netPct)=>({pair,horizon:5,grossPct,netPct,probabilityUp:.65,probabilityNet:.1,samples:600,trainedThrough:at-60000,spreadPct:.02,volumeEur:1000000,bid:99.99,ask:100.01,updatedAt:at});
 const paper0=newPaper(100);
-const pick=selectRotation([f("BTC/EUR",.1,-1.7),f("ALT/EUR",.7,-1.1)],testAssets,paper0,DEFAULT_SETTINGS,at);
+const pick=selectRotation([f("BTC/EUR",.1,-1.7),f("ALT/EUR",2.5,.7)],testAssets,paper0,DEFAULT_SETTINGS,at);
 assert.equal(pick.forecast.pair,"ALT/EUR");
 assert.ok(pick.budget>8&&pick.budget<=10);
 assert.equal(rotationOrderBudget(paper0,DEFAULT_SETTINGS,11),null);
 const recentLoss={...paper0,trades:[{pair:"ALT/EUR",exitAt:at-5000,pnl:-.5}]};
-assert.equal(selectRotation([f("BTC/EUR",.1,-1.7),f("ALT/EUR",.7,-1.1)],testAssets,recentLoss,DEFAULT_SETTINGS,at).forecast.pair,"BTC/EUR");
+assert.equal(selectRotation([f("BTC/EUR",2,.2),f("ALT/EUR",2.5,.7)],testAssets,recentLoss,DEFAULT_SETTINGS,at).forecast.pair,"BTC/EUR");
 assert.equal(selectRotation([f("BTC/EUR",-.1,-1.8)],testAssets,paper0,DEFAULT_SETTINGS,at),null);
 const firstObs=observeForecasts(undefined,[f("ALT/EUR",.7,-1.1)],tick(at),at,DEFAULT_SETTINGS);
 assert.equal(firstObs.pending.length,1);assert.equal(firstObs.total.count,0);
@@ -102,3 +102,5 @@ assert.equal(completed.total.count,1);assert.equal(completed.total.directionCorr
 assert.ok(completed.latest[0].netPct>0&&completed.latest[0].netPct<2,"Actual observed net deducts full friction");
 assert.equal(observeForecasts(firstObs,[],{},at+400000,DEFAULT_SETTINGS).expired,1);
 console.log("Broad-market selection and observation checks OK");
+
+assert.equal(selectRotation([f("BTC/EUR",.2,-1.5),f("ALT/EUR",1.7,0)],testAssets,paper0,DEFAULT_SETTINGS,at),null);

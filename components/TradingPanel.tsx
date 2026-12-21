@@ -54,7 +54,7 @@ function TradeTable({trades,fmt}:{trades:Trade[];fmt:(v:number)=>string}){
     <td>{stamp(t.exitAt)}<small>{price(t.exit)}</small></td>
     <td className="right">{fmt(t.budget)}</td><td className="right">{fmt(t.entryFee+t.exitFee)}</td>
     <td className={`right ${tone(t.pnl)}`}><b>{fmt(t.pnl)}</b></td><td>{t.reason}</td>
-  </tr>)}</tbody></table></div>:<div className="tr-empty">No hay operaciones cerradas. No hay salidas registradas todavía.</div>;
+  </tr>)}</tbody></table></div>:<div className="tr-empty">Sin operaciones cerradas.</div>;
 }
 export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{active:boolean;amountsVisible:boolean;onToggleAmounts:()=>void}){
   const [cloud,setCloud]=useState<CloudState|null>(null);
@@ -67,12 +67,12 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
   const [loading,setLoading]=useState(false);
   const [pending,setPending]=useState<CloudAction|null>(null);
   const [refresh,setRefresh]=useState(0);
-  const [view,setView]=useState<"live"|"backtest"|"settings">("live");
+  const [view,setView]=useState<"live"|"market"|"history"|"backtest"|"settings">("live");
   const [backtest,setBacktest]=useState<Backtest|null>(null);
   const [isVisible,setIsVisible]=useState(true);
   const [legacy,setLegacy]=useState<string|null>(null);
   const [chartPair,setChartPair]=useState<Pair|null>(null);
-  const pair=chartPair??cloud?.paper.position?.pair??cloud?.lab?.forecasts[0]?.pair??cloud?.settings.pair;
+  const pair=chartPair??cloud?.lab?.forecasts[0]?.pair??cloud?.settings.pair;
   const fmt=(n:number)=>amountsVisible?euro(n):"••••";
   const fmtSigned=(n:number)=>amountsVisible?signed(n):"••••";
   function accept(next:CloudState){
@@ -111,7 +111,7 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
     return()=>{cancelled=true;controller.abort();window.clearInterval(id);};
   },[active,isVisible,refresh]);
   useEffect(()=>{
-    if(!active||!isVisible||!pair)return;
+    if(!active||!isVisible||!pair||(view!=="market"&&view!=="backtest"))return;
     let cancelled=false,busy=false;
     const controller=new AbortController();
     async function readMarket(){
@@ -129,7 +129,7 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
     void readMarket();
     const id=window.setInterval(()=>void readMarket(),30000);
     return()=>{cancelled=true;controller.abort();window.clearInterval(id);};
-  },[active,isVisible,pair,refresh,cloud?.generation]);
+  },[active,isVisible,pair,view,refresh,cloud?.generation]);
   async function send(action:CloudAction,settings?:Settings){
     const current=cloudRef.current;if(!current||pending)return;
     setPending(action);setActionError("");
@@ -196,57 +196,73 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
   const portfolioValue=paper.position&&positionQuote&&positionFresh?liquidationValue(paper,positionQuote.bid,settings):paper.position?(paper.equity.at(-1)?.value??paper.cash+paper.position.budget):paper.cash;
   const net=portfolioValue-paper.initial;
   const win=paper.closedCount?paper.wins/paper.closedCount*100:0;
+  const leader=lab?.forecasts[0];
+  const stale=!workerFresh||Boolean(cloud.workerError||cloudError)||!lab?.scanAt||Date.now()-lab.scanAt>120000;
+  const decision=!running?"Simulación pausada":stale?"Esperando datos recientes":rp?.halt??(rp?.position?"Posición abierta":lab?.decision??"Esperando un análisis");
+  const recent=obs?.latest.slice(-3).reverse()??[];
+  const pendingCount=obs?.pendingCount??obs?.pending.length??0;
   return <section className="trading-panel" aria-label="Trading IA">
-    <header className="page-header tr-header"><div><p className="eyebrow">Laboratorio de inversión</p><h1>Trading IA</h1>
-      <p className="muted">Automatización 24/7 en la nube · Mercado real de Kraken.</p></div>
-      <div className="tr-header-actions"><button className="button secondary" onClick={onToggleAmounts}>{amountsVisible?"Ocultar importes":"Mostrar importes"}</button>
-        <span className="tr-mode">24/7 · SIMULACIÓN VIRTUAL</span></div></header>
+    <header className="page-header tr-header"><div><h1>Trading IA</h1><p className="muted">Simulación · Kraken EUR · {cloud.lastSuccessAt?new Date(cloud.lastSuccessAt).toLocaleTimeString("es-ES"):"Sin datos"}</p></div>
+      <button className="button secondary" onClick={onToggleAmounts}>{amountsVisible?"Ocultar importes":"Mostrar importes"}</button></header>
     <div className="tr-toolbar panel">
-      <div className="tr-status"><span className={`tr-dot ${running&&workerFresh&&!cloud.workerError&&!cloudError?"online":""}`}/><div><b>{status}</b><small>{settings.marketMode==="auto"?"Mercado EUR automático":settings.pair} · Velas 1 min · Servidor cada 15 s</small></div></div>
+      <div className="tr-status"><span className={`tr-dot ${running&&workerFresh&&!cloud.workerError&&!cloudError?"online":""}`}/><div><b>{status}</b><small>{settings.marketMode==="auto"?"Mercado EUR automático":settings.pair} · Cada 15 s</small></div></div>
       <div className="tr-actions"><button className="button secondary" onClick={()=>setRefresh(i=>i+1)} disabled={loading}>Actualizar</button>
         {running?<button className="button tr-stop" disabled={Boolean(pending||cloudError)} onClick={()=>void send("pause")}>{pending==="pause"?"Pausando…":"Pausar bot"}</button>:<button className="button primary" disabled={Boolean(pending||cloudError)} onClick={()=>void send("start")}>{pending==="start"?"Iniciando…":"Iniciar simulación 24/7"}</button>}
-        <button className="button secondary" disabled={!(paper.position||lab?.exploration.position||rp?.position)||Boolean(pending||cloudError)} onClick={()=>void send("close")}>{pending==="close"?"Cerrando…":"Cerrar posiciones y pausar"}</button></div>
+        <button className="button secondary" hidden={!(paper.position||lab?.exploration.position||rp?.position)} disabled={Boolean(pending||cloudError)} onClick={()=>void send("close")}>{pending==="close"?"Cerrando…":"Cerrar posiciones y pausar"}</button></div>
     </div>
-    <div className="tr-cloud-info"><span><span className={`tr-dot ${workerFresh&&running&&!cloud.workerError?"online":""}`}/> <b>Servidor independiente</b></span><span>Último ciclo: <b>{cloud.lastTickAt?new Date(cloud.lastTickAt).toLocaleTimeString("es-ES"):"—"}</b></span><span>Ciclos ejecutados: <b>{cloud.tickCount.toLocaleString("es-ES")}</b></span><span>Última cotización válida: <b>{cloud.lastSuccessAt?new Date(cloud.lastSuccessAt).toLocaleTimeString("es-ES"):"—"}</b></span></div>
     {cloudError&&<div role="alert" className="tr-alert">{cloudError} El servidor puede seguir activo; no se ha confirmado el estado actual.</div>}
     {cloud.workerError&&<div role="alert" className="tr-alert">{cloud.workerError}</div>}
-    {marketError&&<div role="alert" className="tr-alert">Gráfico: {marketError}</div>}
+    {(view==="market"||view==="backtest")&&marketError&&<div role="alert" className="tr-alert">Gráfico: {marketError}</div>}
     {actionError&&<div role="alert" className="tr-alert">{actionError}</div>}
     {paper.halt&&<div role="alert" className="tr-alert">Estrategia predictiva bloqueada: {paper.halt}. La exploración tiene su propio límite.</div>}
     <div className="tr-tabs" role="tablist" aria-label="Vistas de trading">
-      {([["live","Panel"],["backtest","Backtesting"],["settings","Configuración"]] as const).map(([id,label])=><button key={id} role="tab" aria-selected={view===id} className={view===id?"selected":""} onClick={()=>setView(id)}>{label}</button>)}
+      {([["live","Resumen"],["market","Mercado"],["history","Historial"],["backtest","Pruebas"],["settings","Ajustes"]] as const).map(([id,label])=><button key={id} role="tab" aria-selected={view===id} className={view===id?"selected":""} onClick={()=>{if(id==="backtest"&&pair)setChartPair(pair);setView(id);}}>{label}</button>)}
     </div>
     {view==="live"&&<>
       <article className="panel tr-rotation">
-        <div className="tr-section-head"><div><h2>Rotación continua · simulación</h2><p className="muted">Pruebas de {settings.horizon} min con el mejor retorno neto entre activos con subida bruta prevista. Las pruebas pueden perder tras costes.</p></div><span className={`tr-mode ${rp?.halt?"tr-rotation-halt":""}`}>{!running?"Pausada":rp?.halt??(rp?.position?"Posición abierta":"Buscando entrada")}</span></div>
+
+        <div className="tr-section-head"><h2>Rotación · {settings.horizon} min</h2><span className="muted">{lab?.forecasts.length??0} previsiones de {lab?.eligibleCount??0} pares aptos</span></div>
         <div className="stats-grid tr-stats">
           <Metric label="Capital virtual" value={fmt(rv)} detail={rp?`Inicial: ${fmt(rp.initial)}`:"Esperando primer ciclo"}/>
           <Metric label="Resultado acumulado" value={fmtSigned(rv-(rp?.initial??settings.capital))} className={amountsVisible?tone(rv-(rp?.initial??settings.capital)):""} detail={rotation&&amountsVisible?`Hoy: ${pct((rv/rotation.dayOpening-1)*100)}`:"—"}/>
-          <Metric label="Operaciones rotación" value={String(rp?.closedCount??0)} detail={rp?.position?`+1 abierta · ${rp.position.pair}`:rp?.halt??"Esperando nueva cotización"}/>
+          <Metric label="Cerradas" value={String(rp?.closedCount??0)} detail={rp?.position?`+1 abierta · ${rp.position.pair}`:rp?.halt??"Sin posición"}/>
           <Metric label="Comisiones" value={fmt(rp?.totalFees??0)} detail={`${pct(settings.feePct)} por lado`}/>
         </div>
-        <div className="tr-section-head"><div><h3>Evolución del capital</h3><p className="muted">Valor neto de liquidación · muestras de un minuto</p></div><div className="tr-range">{[15,60,360,1440].map(m=><button key={m} className={`button secondary ${rotationRange===m?"tr-range-active":""}`} aria-pressed={rotationRange===m} onClick={()=>setRotationRange(m)}>{m===15?"15 min":m===60?"1 h":m===360?"6 h":"24 h"}</button>)}</div></div>
+        <div className="tr-section-head"><div><h3>Evolución del capital</h3><p className="muted">Saldo tras costes de salida</p></div><div className="tr-range">{[15,60,360,1440].map(m=><button key={m} className={`button secondary ${rotationRange===m?"tr-range-active":""}`} aria-pressed={rotationRange===m} onClick={()=>setRotationRange(m)}>{m===15?"15 min":m===60?"1 h":m===360?"6 h":"24 h"}</button>)}</div></div>
         {amountsVisible?<Chart values={rotationPoints.map(p=>p.value)} label="Capital virtual de rotación"/>:<div className="tr-chart-empty">Importes ocultos</div>}
         {rotationPoints.length>1&&<div className="tr-range-dates"><span>{stamp(rotationPoints[0].time)}</span><span>{stamp(rotationPoints.at(-1)!.time)}</span></div>}
-        <div className="tr-rotation-detail">
-          <div><small>Posición actual</small><b>{rp?.position?.pair??"Sin posición"}</b>{rp?.position&&<span>{fmt(rp.position.budget)} · entrada {stamp(rp.position.entryAt)} · salida máxima {stamp(rp.position.entryAt+(rp.position.horizonMinutes??settings.horizon)*60000)}</span>}</div>
-          <div><small>Siguiente importe virtual</small><b>{rp?fmt(rotationBudget(rp,settings)):"—"}</b><span>Importe base; ajustable hasta 10 € por el mínimo del mercado. No se repone el saldo.</span></div>
-          <div><small>Movimientos cerrados totales</small><b>{paper.closedCount+(lab?.exploration.closedCount??0)+(rp?.closedCount??0)}</b><span>Incluye las pruebas anteriores.</span></div>
-        </div>
-        {rp?.halt&&<p className="tr-note">{rp.halt}. {rp.halt.startsWith("Pausa por pérdida diaria")?"La cuenta vuelve a explorar el siguiente día sin recuperar el capital perdido.":"Se conserva todo el historial."}</p>}
-        <p className="tr-note">Sin activo fijo. Tras una operación con pérdidas, ese par queda 15 min en pausa para la rotación. Si no hay subida prevista, espera. Cuenta virtual independiente. Pérdida diaria máxima objetivo: {pct(settings.maxLossPct)} del saldo de apertura; pausa hasta el día siguiente. Límite acumulado: 50 % del capital inicial. Los saltos de precio pueden superar estos límites. El resultado incluye todos los costes.</p>
-        <div className="tr-section-head"><h3>Últimas operaciones de rotación</h3><button className="button secondary" disabled={!rp?.trades.length||!amountsVisible} onClick={()=>rp&&exportCsv(rp.trades,"rotacion")}>Exportar CSV</button></div>
-        <TradeTable trades={rp?.trades.slice(-12)??[]} fmt={fmt}/>
+
+        <div className="tr-now" role="status"><div><small>Decisión de rotación</small><b>{decision}</b>
+        {rp?.position&&<span>{rp.position.pair} · {fmt(rp.position.budget)} · salida prevista {stamp(rp.position.entryAt+(rp.position.horizonMinutes??settings.horizon)*60000)}</span>}
+        </div><div><small>Mejor previsión neta del análisis</small><b>{leader&&!stale?leader.pair+" · "+pct(leader.netPct):"—"}</b>
+        <button className="tr-asset" onClick={()=>setView("market")}>Ver mercado</button></div></div>
       </article>
-      {lab?.exploration.halt&&<div role="status" className="tr-alert">Exploración inicial detenida: {lab.exploration.closedCount} operaciones, {fmtSigned(lab.exploration.realized)} de resultado. Datos conservados; la rotación es un experimento separado.</div>}
+      <article className="panel tr-brief"><div className="tr-section-head"><h2>Últimas previsiones evaluadas</h2><span className="muted">{pendingCount} pendientes</span></div>
+      {recent.length?<div className="tr-mini">{recent.map(r=><div key={r.pair+r.at}><b>{r.pair}</b><small>{stamp(r.at)}</small><span>Previsto {pct(r.predictedNet)}</span><strong className={tone(r.netPct)}>Observado {pct(r.netPct)}</strong></div>)}</div>:<p className="muted">Esperando las primeras cotizaciones de salida.</p>}
+      <p className="muted">Resultados hipotéticos tras costes. El saldo solo cambia con las operaciones simuladas.</p></article>
+      <article className="panel tr-brief"><div className="tr-section-head"><h2>Últimos cierres de rotación</h2><button className="tr-asset" onClick={()=>setView("history")}>Ver historial</button></div>
+      <div className="tr-mini">{rp?.trades.slice(-3).reverse().map(t=><div key={t.entryAt}><b>{t.pair}</b><small>{stamp(t.exitAt)}</small><span>{t.reason}</span><strong className={amountsVisible?tone(t.pnl):""}>{fmtSigned(t.pnl)}</strong></div>)}</div>
+      {!rp?.trades.length&&<p className="muted">Sin cierres de rotación.</p>}</article>
+    </>}
+    {view==="market"&&<div className="stack">
       <article className="panel tr-scan"><div className="tr-section-head"><div><h2>Explorador multi-activo</h2><p className="muted">Kraken spot EUR · comparación de todo el universo elegible cada minuto · análisis OHLC por prioridad y rotación</p></div><span className="tr-quote-state">{lab?.scanAt?stamp(lab.scanAt):"Esperando primer análisis"}</span></div>
         <div className="tr-scan-summary"><span><b>{lab?.universeCount??0}</b> mercados detectados</span><span><b>{lab?.screen?.length??0}</b> con cotización en el último barrido</span><span><b>{lab?.eligibleCount??0}</b> aptos ahora</span><span><b>{coverage}</b> consultados en 15 min</span><span><b>{lab?.forecasts.length??0}</b> previsiones nuevas</span><span><b>{lab?.scanErrors??0}</b> sin datos suficientes</span></div>
-        {lab?.forecasts.length?<div className="table-scroll"><table className="data-table tr-table"><thead><tr><th>Activo</th><th className="right">Subida bruta est.</th><th className="right">Resultado neto est.</th><th className="right">Prob. subida</th><th className="right">Prob. beneficio</th><th className="right">Spread</th><th>Señal</th></tr></thead><tbody>{lab.forecasts.map(f=><tr key={f.pair}><td><button className="tr-asset" onClick={()=>{setChartPair(f.pair);setMarket(null);setBacktest(null);}}>{f.pair}</button></td><td className={`right ${tone(f.grossPct)}`}>{pct(f.grossPct)}</td><td className={`right ${tone(f.netPct)}`}><b>{pct(f.netPct)}</b></td><td className="right">{pct(f.probabilityUp*100)}</td><td className="right">{pct(f.probabilityNet*100)}</td><td className="right">{pct(f.spreadPct)}</td><td>{Date.now()-f.updatedAt>120000?"Antigua":f.netPct>0&&f.probabilityNet>=settings.threshold/100?"Candidata":"Esperar"}</td></tr>)}</tbody></table></div>:<div className="tr-empty">Esperando las primeras previsiones válidas.</div>}
+        {lab?.forecasts.length?<div className="table-scroll"><table className="data-table tr-table"><thead><tr><th>Activo</th><th className="right">Subida bruta est.</th><th className="right">Resultado neto est.</th><th className="right">Prob. subida</th><th className="right">Prob. beneficio</th><th className="right">Spread</th><th>Señal</th></tr></thead><tbody>{lab.forecasts.map(f=><tr key={f.pair}><td><button className="tr-asset" onClick={()=>{if(f.pair!==pair)setMarket(null);setChartPair(f.pair);setBacktest(null);}}>{f.pair}</button></td><td className={`right ${tone(f.grossPct)}`}>{pct(f.grossPct)}</td><td className={`right ${tone(f.netPct)}`}><b>{pct(f.netPct)}</b></td><td className="right">{pct(f.probabilityUp*100)}</td><td className="right">{pct(f.probabilityNet*100)}</td><td className="right">{pct(f.spreadPct)}</td><td>{Date.now()-f.updatedAt>120000?"Antigua":f.netPct>0&&f.probabilityNet>=settings.threshold/100?"Candidata":"Esperar"}</td></tr>)}</tbody></table></div>:<div className="tr-empty">Esperando las primeras previsiones válidas.</div>}
         <p className="tr-note">Estimaciones estadísticas de {settings.horizon} min. La mitad de las plazas del análisis se asigna a movimientos recientes y la otra mitad a los pares menos consultados. No se reserva una plaza para BTC. El resultado neto descuenta comisiones, spread y deslizamiento.</p>
         <div className="tr-section-head"><div><h3>Radar de todo el mercado elegible</h3><p className="muted">Cambios observados en el precio medio, no previsiones de rentabilidad.</p></div><button className="button secondary" onClick={()=>setAllScreen(v=>!v)}>{allScreen?"Ver primeros 10":`Ver los ${screened.length} activos`}</button></div>
-        {screened.length?<div className="table-scroll tr-screen-table"><table className="data-table tr-table"><thead><tr><th>Activo</th><th className="right">1 min</th><th className="right">5 min</th><th className="right">15 min</th><th className="right">Rango 5 min</th><th className="right">Spread</th><th>Último análisis</th><th className="right">Casos</th><th className="right">Neto observado medio</th></tr></thead><tbody>{(allScreen?screened:screened.slice(0,10)).map(a=><tr key={a.pair}><td><button className="tr-asset" onClick={()=>{setChartPair(a.pair);setMarket(null);setBacktest(null);}}>{a.pair}</button></td>{[a.momentum1,a.momentum5,a.momentum15].map((v,i)=><td key={i} className={`right ${v===null?"":tone(v)}`}>{v===null?"—":pct(v)}</td>)}<td className="right">{pct(a.range5)}</td><td className="right">{pct(a.spreadPct)}</td><td>{lab?.analysedAt?.[a.pair]?stamp(lab.analysedAt[a.pair]):"Pendiente"}</td><td className="right">{obs?.byPair[a.pair]?.count??0}</td><td className={`right ${tone(obs?.byPair[a.pair]?.netSum??0)}`}>{obs?.byPair[a.pair]?.count?pct(obs.byPair[a.pair].netSum/obs.byPair[a.pair].count):"—"}</td></tr>)}</tbody></table></div>:<div className="tr-empty">Esperando el barrido de precios. Los movimientos se completan con muestras nuevas.</div>}
+        {screened.length?<div className="table-scroll tr-screen-table"><table className="data-table tr-table"><thead><tr><th>Activo</th><th className="right">1 min</th><th className="right">5 min</th><th className="right">15 min</th><th className="right">Rango 5 min</th><th className="right">Spread</th><th>Último análisis</th><th className="right">Casos</th><th className="right">Neto observado medio</th></tr></thead><tbody>{(allScreen?screened:screened.slice(0,10)).map(a=><tr key={a.pair}><td><button className="tr-asset" onClick={()=>{if(a.pair!==pair)setMarket(null);setChartPair(a.pair);setBacktest(null);}}>{a.pair}</button></td>{[a.momentum1,a.momentum5,a.momentum15].map((v,i)=><td key={i} className={`right ${v===null?"":tone(v)}`}>{v===null?"—":pct(v)}</td>)}<td className="right">{pct(a.range5)}</td><td className="right">{pct(a.spreadPct)}</td><td>{lab?.analysedAt?.[a.pair]?stamp(lab.analysedAt[a.pair]):"Pendiente"}</td><td className="right">{obs?.byPair[a.pair]?.count??0}</td><td className={`right ${tone(obs?.byPair[a.pair]?.netSum??0)}`}>{obs?.byPair[a.pair]?.count?pct(obs.byPair[a.pair].netSum/obs.byPair[a.pair].count):"—"}</td></tr>)}</tbody></table></div>:<div className="tr-empty">Esperando el barrido de precios. Los movimientos se completan con muestras nuevas.</div>}
       </article>
-      <article className="panel tr-scan"><div className="tr-section-head"><div><h2>Validación de patrones</h2><p className="muted">Previsiones contrastadas con cotizaciones posteriores al horizonte, sin ejecutar operaciones.</p></div><span className="tr-mode">{obs?.pending.length??0} pendientes</span></div>
+      <div className="tr-main-grid">
+        <article className="panel tr-market"><div className="tr-section-head"><div><h2>{pair??settings.pair}</h2><p className="muted">Últimas dos horas · velas completas de 1 minuto</p></div><span className="tr-quote-state">{safeMarket?`Kraken · ${stamp(safeMarket.updatedAt)}`:"Sin cotización"}</span></div>
+          <Chart values={latest.map(c=>c.close)} label={`Precio de ${pair}`} color="#344c69" priceChart/>
+          <div className="tr-quote"><div><span>Compra (ask)</span><b>{quote?price(quote.ask):"—"}</b></div><div><span>Venta (bid)</span><b>{quote?price(quote.bid):"—"}</b></div><div><span>Diferencial</span><b>{quote?pct((quote.ask-quote.bid)/((quote.ask+quote.bid)/2)*100):"—"}</b></div></div></article>
+        <article className="panel tr-model"><h2>Modelo · {lab?.forecasts[0]?.pair??"—"}</h2><p className="muted">Vecinos históricos · horizonte de {settings.horizon} min</p>
+          <div className="tr-signal"><span className="tr-label">Probabilidad estimada de subida neta</span><strong>{signal?.probability!=null?pct(signal.probability*100):"—"}</strong>
+            <div className="tr-gauge"><div style={{width:`${(signal?.probability??0)*100}%`}}/><i style={{left:`${settings.threshold}%`}}/></div><small>Umbral de entrada: {settings.threshold} %</small></div>
+          <div className="tr-decision"><b>{modelLabel}</b><span>{signal?.probability===null?"No hay una previsión válida reciente.":signal?.probability===undefined?"Esperando cotizaciones.":"Estimación estadística no calibrada; una señal necesita expectativa neta positiva."}</span></div>
+          <div className="tr-model-facts"><span>Muestras de entrenamiento<b>{signal?.samples??"—"}</b></span><span>Prob. subida bruta estimada<b>{signal?pct(signal.positiveRate*100):"—"}</b></span><span>Último entrenamiento<b>{signal?.trainedThrough?stamp(signal.trainedThrough):"—"}</b></span></div></article>
+      </div>
+      <article className="panel tr-scan"><div className="tr-section-head"><div><h2>Validación de patrones</h2><p className="muted">Previsiones contrastadas con cotizaciones posteriores al horizonte, sin ejecutar operaciones.</p></div><span className="tr-mode">{pendingCount} pendientes</span></div>
         <div className="stats-grid tr-stats">
           <Metric label="Observaciones evaluadas" value={String(obs?.total.count??0)}/>
           <Metric label="Acierto de dirección" value={obs?.total.count?pct(obs.total.directionCorrect/obs.total.count*100):"—"}/>
@@ -256,25 +272,22 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
         {obs?.latest.length?<div className="table-scroll"><table className="data-table tr-table"><thead><tr><th>Activo</th><th>Hora previsión</th><th className="right">Neto previsto</th><th className="right">Neto observado</th></tr></thead><tbody>{[...obs.latest].reverse().slice(0,12).map((v,i)=><tr key={v.pair+"-"+v.at+"-"+i}><td><b>{v.pair}</b></td><td>{stamp(v.at)}</td><td className={`right ${tone(v.predictedNet)}`}>{pct(v.predictedNet)}</td><td className={`right ${tone(v.netPct)}`}>{pct(v.netPct)}</td></tr>)}</tbody></table></div>:<div className="tr-empty">Las primeras comparaciones se completarán tras {settings.horizon} minutos de cotizaciones válidas.</div>}
         <p className="tr-note">Estos casos pueden solaparse en el tiempo: no son operaciones cerradas ni evidencia de rentabilidad. Las observaciones con cotización ausente no se inventan ({obs?.expired??0} caducadas).</p>
       </article>
+
+    </div>}
+    {view==="history"&&<div className="stack">
       <article className="panel"><div className="tr-section-head"><div><h2>Comparativa de estrategias</h2><p className="muted">Experimentos virtuales independientes, no dinero adicional invertido.</p></div><span className="tr-mode">Objetivo diario: {pct(settings.dailyTargetPct)}</span></div>
         <div className="tr-strategies">{([{label:"Predictiva",detail:"Compra solo con expectativa neta positiva",value:portfolioValue,initial:paper.initial,day:lab?.daily?.main,position:paper.position?.pair,halt:paper.halt,closed:paper.closedCount},{label:"Exploración",detail:"Prueba exploratoria original",value:lab?paperValue(lab.exploration):settings.capital,initial:lab?.exploration.initial??settings.capital,day:lab?.daily?.explore,position:lab?.exploration.position?.pair,halt:lab?.exploration.halt,closed:lab?.exploration.closedCount??0},{label:"Rotación",detail:"Muestra continua de entradas pequeñas",value:rv,initial:rp?.initial??settings.capital,day:rotation?.dayOpening,position:rp?.position?.pair,halt:rp?.halt??null,closed:rp?.closedCount??0},{label:"Comprar y mantener",detail:"Referencia histórica pasiva · no influye en la selección",value:lab?.reference?.value??settings.capital,initial:settings.capital,day:lab?.daily?.reference,position:lab?.reference?.pair,halt:null,closed:undefined}]).map(x=><div className="tr-strategy" key={x.label}><b>{x.label}</b><small>{x.detail}</small><strong>{fmt(x.value)}</strong><span className={amountsVisible?tone(x.value-x.initial):""}>{amountsVisible?pct((x.value/x.initial-1)*100):"••••"} acumulado</span><span>Hoy: {x.day&&amountsVisible?pct((x.value/x.day-1)*100):"—"}</span><small>{x.halt?"Límite alcanzado":x.position?`Posición: ${x.position}`:"En efectivo"}{x.closed!==undefined?` · ${x.closed} cerradas`:""}</small></div>)}</div>
         <p className="tr-note">El objetivo del {settings.dailyTargetPct} % es una referencia de seguimiento, no condiciona las compras ni aumenta el riesgo. La exploración puede perder dinero virtual incluso si acierta la dirección. El día se calcula en hora de Madrid desde el primer ciclo disponible.</p>
       </article>
-      <div className="stats-grid tr-stats">
+<article className="panel tr-history">        <div className="tr-section-head"><h3>Rotación · últimos 1.000 cierres</h3><button className="button secondary" disabled={!rp?.trades.length||!amountsVisible} onClick={()=>rp&&exportCsv(rp.trades,"rotacion")}>Exportar CSV</button></div>
+        <TradeTable trades={rp?.trades??[]} fmt={fmt}/>
+      </article>
+      {lab?.exploration.halt&&<div role="status" className="tr-alert">Exploración inicial detenida: {lab.exploration.closedCount} operaciones, {fmtSigned(lab.exploration.realized)} de resultado. Datos conservados; la rotación es un experimento separado.</div>}
+<details className="panel"><summary>Detalle de la cuenta predictiva</summary>      <div className="stats-grid tr-stats">
         <Metric label="Patrimonio predictivo" value={fmt(portfolioValue)} detail={paper.position&&!positionFresh?"Valor estimado · cotización antigua":`Inicial: ${fmt(paper.initial)}`}/>
         <Metric label="Resultado neto" value={fmtSigned(net)} className={amountsVisible?tone(net):""} detail={amountsVisible?pct(net/paper.initial*100):"••••"}/>
         <Metric label="Operaciones predictivas cerradas" value={String(paper.closedCount)} detail={paper.closedCount?`${pct(win)} rentables`:"Sin operaciones todavía"}/>
         <Metric label="Comisiones simuladas" value={fmt(paper.totalFees)} detail={`Máx. caída: ${amountsVisible?pct(paper.worstDrawdown):"••••"}`}/>
-      </div>
-      <div className="tr-main-grid">
-        <article className="panel tr-market"><div className="tr-section-head"><div><h2>{pair??settings.pair}</h2><p className="muted">Últimas dos horas · velas completas de 1 minuto</p></div><span className="tr-quote-state">{safeMarket?`Kraken · ${stamp(safeMarket.updatedAt)}`:"Sin cotización"}</span></div>
-          <Chart values={latest.map(c=>c.close)} label={`Precio de ${pair}`} color="#344c69" priceChart/>
-          <div className="tr-quote"><div><span>Compra (ask)</span><b>{quote?price(quote.ask):"—"}</b></div><div><span>Venta (bid)</span><b>{quote?price(quote.bid):"—"}</b></div><div><span>Diferencial</span><b>{quote?pct((quote.ask-quote.bid)/((quote.ask+quote.bid)/2)*100):"—"}</b></div></div></article>
-        <article className="panel tr-model"><h2>Motor predictivo</h2><p className="muted">Vecinos históricos · horizonte de {settings.horizon} min</p>
-          <div className="tr-signal"><span className="tr-label">Probabilidad estimada de subida neta</span><strong>{signal?.probability!=null?pct(signal.probability*100):"—"}</strong>
-            <div className="tr-gauge"><div style={{width:`${(signal?.probability??0)*100}%`}}/><i style={{left:`${settings.threshold}%`}}/></div><small>Umbral de entrada: {settings.threshold} %</small></div>
-          <div className="tr-decision"><b>{modelLabel}</b><span>{signal?.probability===null?"No hay una previsión válida reciente.":signal?.probability===undefined?"Esperando cotizaciones.":"Estimación estadística no calibrada; una señal necesita expectativa neta positiva."}</span></div>
-          <div className="tr-model-facts"><span>Muestras de entrenamiento<b>{signal?.samples??"—"}</b></span><span>Prob. subida bruta estimada<b>{signal?pct(signal.positiveRate*100):"—"}</b></span><span>Último entrenamiento<b>{signal?.trainedThrough?stamp(signal.trainedThrough):"—"}</b></span></div></article>
       </div>
       <div className="tr-main-grid tr-lower">
         <article className="panel"><div className="tr-section-head"><div><h2>Evolución del patrimonio</h2><p className="muted">Valor virtual tras costes de liquidación</p></div><span>{fmtSigned(net)}</span></div>
@@ -287,10 +300,9 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
           </div>:<div className="tr-empty tr-position-empty">Sin posición abierta.<br/>El bot puede mantener como máximo una compra virtual.</div>}
           <small className="muted">Stop loss neto {pct(settings.stopLossPct)} · Take profit neto {pct(settings.takeProfitPct)}.</small></article>
       </div>
-      <article className="panel tr-history"><div className="tr-section-head"><div><h2>Historial de operaciones</h2><p className="muted">Estrategia predictiva · Últimas 1.000</p></div><button className="button secondary" disabled={!paper.trades.length||!amountsVisible} onClick={()=>exportCsv(paper.trades,"simulacion")}>Exportar CSV</button></div><TradeTable trades={paper.trades} fmt={fmt}/></article>
+</details>      <article className="panel tr-history"><div className="tr-section-head"><div><h2>Historial de operaciones</h2><p className="muted">Estrategia predictiva · Últimas 1.000</p></div><button className="button secondary" disabled={!paper.trades.length||!amountsVisible} onClick={()=>exportCsv(paper.trades,"simulacion")}>Exportar CSV</button></div><TradeTable trades={paper.trades} fmt={fmt}/></article>
       {lab&&<article className="panel tr-history"><div className="tr-section-head"><div><h2>Operaciones exploratorias</h2><p className="muted">{lab.exploration.position?`Compra abierta: ${lab.exploration.position.pair} · ${stamp(lab.exploration.position.entryAt)} · ${fmt(lab.exploration.position.budget)}`:"Sin posición exploratoria abierta"} · Comisiones: {fmt(lab.exploration.totalFees)}</p></div><button className="button secondary" disabled={!lab.exploration.trades.length||!amountsVisible} onClick={()=>exportCsv(lab.exploration.trades,"exploracion")}>Exportar CSV</button></div><TradeTable trades={lab.exploration.trades} fmt={fmt}/></article>}
-    </>}
-    {view==="backtest"&&<div className="stack">
+</div>}    {view==="backtest"&&<div className="stack">
       <article className="panel"><div className="tr-section-head"><div><h2>Prueba histórica</h2><p className="muted">Prueba del modelo logístico anterior sobre el activo del gráfico; no valida el explorador multi-activo.</p></div><button className="button primary" disabled={!safeMarket||safeMarket.candles.length<220} onClick={()=>setBacktest(safeMarket?runBacktest(safeMarket.candles,{...settings,pair:safeMarket.pair}):null)}>Ejecutar backtest</button></div>
         <div className="tr-backtest-info"><span>Par <b>{pair}</b></span><span>Velas disponibles <b>{safeMarket?.candles.length??0}</b></span><span>Comisión por lado <b>{pct(settings.feePct)}</b></span><span>Deslizamiento por lado <b>{pct(settings.slippagePct)}</b></span></div>
         <p className="tr-note">Se reserva el tramo cronológico final para las pruebas. Se reentrena cada 60 velas usando solo resultados ya conocidos. Las entradas y salidas se simulan en el siguiente precio observado, con diferencial histórico estimado de {pct(settings.historicalSpreadPct)}. No usa precios futuros para decidir. No altera tu saldo virtual.</p></article>
@@ -306,6 +318,8 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
       </>}
     </div>}
     {view==="settings"&&<div className="stack">
+    <div className="tr-cloud-info"><span><span className={`tr-dot ${workerFresh&&running&&!cloud.workerError?"online":""}`}/> <b>Servidor independiente</b></span><span>Último ciclo: <b>{cloud.lastTickAt?new Date(cloud.lastTickAt).toLocaleTimeString("es-ES"):"—"}</b></span><span>Ciclos ejecutados: <b>{cloud.tickCount.toLocaleString("es-ES")}</b></span><span>Última cotización válida: <b>{cloud.lastSuccessAt?new Date(cloud.lastSuccessAt).toLocaleTimeString("es-ES"):"—"}</b></span></div>
+        <p className="tr-note">Sin activo fijo. Tras una operación con pérdidas, ese par queda 15 min en pausa para la rotación. La rotación exige una previsión neta positiva y ajusta el importe hasta 10 € para cubrir el mínimo del par. Cuenta virtual independiente. Pérdida diaria máxima objetivo: {pct(settings.maxLossPct)} del saldo de apertura; pausa hasta el día siguiente. Límite acumulado: 50 % del capital inicial. Los saltos de precio pueden superar estos límites. El resultado incluye todos los costes.</p>
       <article className="panel"><div className="tr-section-head"><div><h2>Configuración del experimento</h2><p className="muted">Los cambios crean un nuevo historial virtual. Pausa el bot antes de aplicarlos.</p></div></div>
         <div className="tr-form">
           <label>Selección de activos<select value={settingsDraft.marketMode} onChange={e=>setSettingsDraft(s=>({...s,marketMode:e.target.value==="single"?"single":"auto"}))}><option value="auto">Automática · mercado EUR</option><option value="single">Un solo activo</option></select></label>
@@ -328,6 +342,6 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
       <article className="panel"><div className="tr-section-head"><div><h2>Datos del experimento</h2><p className="muted">El saldo y las posiciones se guardan en la nube, por separado de Facturas y Cuentas.</p></div><button className="button tr-stop" disabled={running||Boolean(pending||cloudError)} onClick={()=>apply(true)}>Reiniciar simulación</button></div>
       {legacy&&<div className="tr-note">Se ha conservado una copia del experimento local anterior en este navegador. <button className="button secondary" onClick={exportLegacy}>Descargar copia anterior (JSON)</button></div>}</article>
     </div>}
-    <footer className="tr-footnote">El bot se ejecuta en Supabase cada 15 segundos, incluso con Facturas cerrada y el ordenador apagado. Esta pantalla únicamente consulta y controla el servidor. Pausar detiene las nuevas operaciones y el seguimiento de posiciones; para liquidar ambas estrategias virtuales utiliza «Cerrar posiciones y pausar». La referencia de comprar y mantener no es una orden activa. Las estrategias exploratorias son exclusivamente pruebas virtuales. No se envían órdenes reales. Los resultados son experimentales; si falla el mercado o el servicio, se reintenta en el siguiente ciclo.</footer>
+<footer className="tr-footnote">Solo simulación. Pausar detiene también el seguimiento de posiciones abiertas.</footer>
   </section>;
 }

@@ -216,25 +216,42 @@ export type ScreenAsset=UniverseAsset & {score:number;momentum1:number|null;mome
 export type Observation={pair:Pair;at:number;due:number;entryAsk:number;entryMid:number;grossPct:number;netPct:number;probabilityNet:number;feePct:number;slippagePct:number};
 export type ObservationResult={pair:Pair;at:number;finished:number;predictedGross:number;predictedNet:number;grossPct:number;netPct:number};
 export type ObservationStat={count:number;directionCorrect:number;profitable:number;grossSum:number;netSum:number;predictedNetSum:number};
-export type ObservationLedger={pending:Observation[];latest:ObservationResult[];total:ObservationStat;byPair:Record<string,ObservationStat>;expired:number};
+export type ObservationLedger={pendingCount?:number;pending:Observation[];latest:ObservationResult[];total:ObservationStat;byPair:Record<string,ObservationStat>;expired:number};
 export type Reference={pair:Pair;entryAt:number;entry:number;quantity:number;value:number;updatedAt:number};
 export type Daily={day:string;main:number;explore:number;reference:number|null};
 export type Rotation={paper:Paper;startedAt:number;day:string;dayOpening:number};
-export type Lab={rotation?:Rotation;universe?:UniverseAsset[];screen?:ScreenAsset[];analysedAt?:Record<string,number>;screenAt?:number;observations?:ObservationLedger;rotationSelection?:{pair:Pair;budget:number;netPct:number;grossPct:number;at:number}|null;universeCount:number;eligibleCount:number;shortlist:UniverseAsset[];broadAt:number;scanAt:number;forecasts:Forecast[];quotes:Record<string,Quote>;exploration:Paper;reference:Reference|null;daily:Daily|null;scanErrors:number};
+export type Lab={decision?:string;rotation?:Rotation;universe?:UniverseAsset[];screen?:ScreenAsset[];analysedAt?:Record<string,number>;screenAt?:number;observations?:ObservationLedger;rotationSelection?:{pair:Pair;budget:number;netPct:number;grossPct:number;at:number}|null;universeCount:number;eligibleCount:number;shortlist:UniverseAsset[];broadAt:number;scanAt:number;forecasts:Forecast[];quotes:Record<string,Quote>;exploration:Paper;reference:Reference|null;daily:Daily|null;scanErrors:number};
 export function forecastMarket(m:Market,s:Settings,volumeEur=0):Forecast|null {
  const c=m.candles, through=c.at(-1)?.time??0, current=features(c,c.length-1);
  if(!current||c.length<150||m.updatedAt-through>180000)return null;
  const h=s.horizon;
  const rows:{x:number[];r:number}[]=[];
  for(let i=20;i+h+1<c.length;i++){
-  const end=i+h+1,x=features(c,i);
-  if(x&&c[end].time-c[i].time===(h+1)*60000&&c[i+1].open>0)rows.push({x,r:c[end].open/c[i+1].open-1});
+  const end=i+h+1;
+  if(c[end].time-c[i].time!==(h+1)*60000||c[i+1].open<=0)continue;
+  const x=features(c,i);
+  if(x)rows.push({x,r:c[end].open/c[i+1].open-1});
  }
  if(rows.length<100)return null;
- const center=current.map((_,j)=>mean(rows.map(r=>r.x[j])));
- const scale=center.map((a,j)=>Math.max(1e-8,Math.sqrt(mean(rows.map(r=>(r.x[j]-a)**2)))));
- const neighbors=rows.map(r=>({...r,d:sum(r.x.map((v,j)=>Math.min(36,((v-current[j])/scale[j])**2)))}))
-  .sort((a,b)=>a.d-b.d).slice(0,40);
+ // One pass over training features, then a bounded list of 40 nearest neighbours.
+ const center=current.map(()=>0),variance=current.map(()=>0);
+ for(let i=0;i<rows.length;i++){
+  const x=rows[i].x;
+  for(let j=0;j<x.length;j++){
+   const delta=x[j]-center[j];center[j]+=delta/(i+1);
+   variance[j]+=delta*(x[j]-center[j]);
+  }
+ }
+ const scale=variance.map(v=>Math.max(1e-8,Math.sqrt(Math.max(0,v)/rows.length)));
+ const neighbors:{r:number;d:number}[]=[];
+ for(const row of rows){
+  let d=0;
+  for(let j=0;j<current.length;j++)d+=Math.min(36,((row.x[j]-current[j])/scale[j])**2);
+  if(neighbors.length===40&&d>=neighbors[39].d)continue;
+  let index=neighbors.length;
+  while(index>0&&neighbors[index-1].d>d)index--;
+  neighbors.splice(index,0,{r:row.r,d});if(neighbors.length>40)neighbors.pop();
+ }
  const factor=exitPrice(m.bid,s)*(1-fee(s))/(entryPrice(m.ask,s)*(1+fee(s)));
  const w=neighbors.map(r=>1/(.5+Math.sqrt(r.d))), total=sum(w);
  const expected=(fn:(r:number)=>number)=>sum(neighbors.map((r,i)=>w[i]*fn(r.r)))/total;
@@ -311,7 +328,7 @@ export function selectRotation(forecasts:Forecast[],screen:UniverseAsset[],p:Pap
  const lostRecently=new Set(p.trades.filter(t=>t.pnl<0&&now-t.exitAt<15*60000).map(t=>t.pair));
  const byPair=new Map(screen.map(a=>[a.pair,a]));
  for(const f of rankForecasts(forecasts)){
-  const a=byPair.get(f.pair);if(!a||f.grossPct<=0||lostRecently.has(f.pair))continue;
+  const a=byPair.get(f.pair);if(!a||!(f.netPct>0)||!(f.grossPct>0)||lostRecently.has(f.pair))continue;
   const budget=rotationOrderBudget(p,s,a.minEur);
   if(budget!==null)return {forecast:f,budget};
  }
