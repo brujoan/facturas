@@ -85,6 +85,10 @@ try{
  assert.equal((await (await tick()).json()).reason,"processed");
  assert.equal(state.lab.universeCount,4);
  assert.equal(state.lab.forecasts.length,4);
+ assert.equal(state.lab.universe.length,4);
+ assert.equal(state.lab.screen.length,4);
+ assert.ok(state.lab.observations.pending.length>0);
+ assert.equal(state.lab.observations.total.count,0);
  assert.ok(state.lab.exploration.position,"Exploration opens with real model estimate even when net forecast is insufficient");
  assert.ok(state.lab.reference);
  assert.ok(state.lab.rotation.paper.position);

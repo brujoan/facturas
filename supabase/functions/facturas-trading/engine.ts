@@ -210,11 +210,17 @@ export function runBacktest(c:Candle[],s:Settings):Backtest|null {
 // enter the current features or completed training labels.
 export type Forecast={pair:Pair;horizon:number;grossPct:number;netPct:number;probabilityUp:number;probabilityNet:number;samples:number;trainedThrough:number;spreadPct:number;volumeEur:number;bid:number;ask:number;updatedAt:number};
 export type Quote={pair:Pair;bid:number;ask:number;updatedAt:number};
-export type UniverseAsset={pair:Pair;symbol:string;volumeEur:number;spreadPct:number;minEur:number};
+export type UniverseAsset={pair:Pair;symbol:string;volumeEur:number;spreadPct:number;minEur:number;orderMin?:number;costMin?:number;range24Pct?:number};
+export type ScreenPoint={time:number;mid:number};
+export type ScreenAsset=UniverseAsset & {score:number;momentum1:number|null;momentum5:number|null;momentum15:number|null;range5:number;updatedAt:number;points:ScreenPoint[]};
+export type Observation={pair:Pair;at:number;due:number;entryAsk:number;entryMid:number;grossPct:number;netPct:number;probabilityNet:number;feePct:number;slippagePct:number};
+export type ObservationResult={pair:Pair;at:number;finished:number;predictedGross:number;predictedNet:number;grossPct:number;netPct:number};
+export type ObservationStat={count:number;directionCorrect:number;profitable:number;grossSum:number;netSum:number;predictedNetSum:number};
+export type ObservationLedger={pending:Observation[];latest:ObservationResult[];total:ObservationStat;byPair:Record<string,ObservationStat>;expired:number};
 export type Reference={pair:Pair;entryAt:number;entry:number;quantity:number;value:number;updatedAt:number};
 export type Daily={day:string;main:number;explore:number;reference:number|null};
 export type Rotation={paper:Paper;startedAt:number;day:string;dayOpening:number};
-export type Lab={rotation?:Rotation;universeCount:number;eligibleCount:number;shortlist:UniverseAsset[];broadAt:number;scanAt:number;forecasts:Forecast[];quotes:Record<string,Quote>;exploration:Paper;reference:Reference|null;daily:Daily|null;scanErrors:number};
+export type Lab={rotation?:Rotation;universe?:UniverseAsset[];screen?:ScreenAsset[];analysedAt?:Record<string,number>;screenAt?:number;observations?:ObservationLedger;rotationSelection?:{pair:Pair;budget:number;netPct:number;grossPct:number;at:number}|null;universeCount:number;eligibleCount:number;shortlist:UniverseAsset[];broadAt:number;scanAt:number;forecasts:Forecast[];quotes:Record<string,Quote>;exploration:Paper;reference:Reference|null;daily:Daily|null;scanErrors:number};
 export function forecastMarket(m:Market,s:Settings,volumeEur=0):Forecast|null {
  const c=m.candles, through=c.at(-1)?.time??0, current=features(c,c.length-1);
  if(!current||c.length<150||m.updatedAt-through>180000)return null;
@@ -266,4 +272,71 @@ export function rotationFinish(r:Rotation,p:Paper,s:Settings):Rotation{
  else if(!p.position&&p.cash<5)p={...p,halt:ROTATION_CASH_HALT};
  else if(value<=rotationFloor(r,s)&&!p.position)p={...p,halt:ROTATION_DAY_HALT};
  return {...r,paper:p};
+}
+
+// Market-wide minute samples. No permanently reserved asset, no previous-day price used as a short-term return.
+export function screenMarket(assets:UniverseAsset[],quotes:Record<string,Quote>,previous:ScreenAsset[],now:number,s:Settings):ScreenAsset[]{
+ const old=new Map(previous.map(a=>[a.pair,a]));
+ return assets.flatMap(a=>{
+  const q=quotes[a.pair];if(!q||now-q.updatedAt>25000)return [];
+  const mid=(q.bid+q.ask)/2,spreadPct=(q.ask-q.bid)/mid*100;
+  const minEur=Math.max(a.costMin??0,(a.orderMin??0)*q.ask,a.costMin===undefined&&a.orderMin===undefined?a.minEur:0);
+  const recent=(old.get(a.pair)?.points??[]).filter(p=>p.time>=now-17*60000&&Math.floor(p.time/60000)!==Math.floor(q.updatedAt/60000));
+  const points=[...recent,{time:q.updatedAt,mid}].slice(-18);
+  const mom=(minutes:number)=>{const target=q.updatedAt-minutes*60000;const p=[...recent].reverse().find(p=>p.time<=target+15000&&p.time>=target-90000);return p?(mid/p.mid-1)*100:null;};
+  const momentum1=mom(1),momentum5=mom(5),momentum15=mom(15);
+  const window=points.filter(p=>p.time>=q.updatedAt-5*60000).map(p=>p.mid);
+  const range5=(Math.max(...window)-Math.min(...window))/mid*100;
+  const score=.55*Math.max(0,momentum1??0)+.45*Math.max(0,momentum5??0)+.18*Math.max(0,momentum15??0)+.30*range5+(momentum5===null?.06*Math.min(15,a.range24Pct??0):0)-spreadPct;
+  return [{...a,minEur,spreadPct,score,momentum1,momentum5,momentum15,range5,updatedAt:q.updatedAt,points}];
+ }).sort((a,b)=>b.score-a.score||a.pair.localeCompare(b.pair));
+}
+export function eligibleScreen(screen:ScreenAsset[],s:Settings):ScreenAsset[]{
+ return screen.filter(a=>a.spreadPct<=Math.max(.15,s.historicalSpreadPct*2)&&a.minEur*(1+s.feePct/100)*(1+s.slippagePct/100)<=s.orderSize);
+}
+export function selectMarkets(screen:ScreenAsset[],last:Record<string,number>,limit:number):ScreenAsset[]{
+ if(screen.length<=limit)return screen;
+ const lead=screen.slice(0,Math.ceil(limit/2)),seen=new Set(lead.map(a=>a.pair));
+ const remaining=screen.filter(a=>!seen.has(a.pair)).sort((a,b)=>(last[a.pair]??0)-(last[b.pair]??0)||b.score-a.score||a.pair.localeCompare(b.pair));
+ return [...lead,...remaining.slice(0,Math.max(0,limit-lead.length))];
+}
+export function rotationOrderBudget(p:Paper,s:Settings,minEur:number):number|null{
+ const base=rotationBudget(p,s),cap=Math.min(10,s.orderSize,p.cash);
+ const needed=Math.ceil((minEur*(1+s.feePct/100)*(1+s.slippagePct/100)+.01)*100)/100;
+ const size=Math.max(base,needed);
+ return size>=5&&size<=cap?size:null;
+}
+export function selectRotation(forecasts:Forecast[],screen:UniverseAsset[],p:Paper,s:Settings,now:number):{forecast:Forecast;budget:number}|null{
+ // A losing asset does not get repeatedly sampled immediately. Any asset can qualify again after cooldown.
+ const lostRecently=new Set(p.trades.filter(t=>t.pnl<0&&now-t.exitAt<15*60000).map(t=>t.pair));
+ const byPair=new Map(screen.map(a=>[a.pair,a]));
+ for(const f of rankForecasts(forecasts)){
+  const a=byPair.get(f.pair);if(!a||f.grossPct<=0||lostRecently.has(f.pair))continue;
+  const budget=rotationOrderBudget(p,s,a.minEur);
+  if(budget!==null)return {forecast:f,budget};
+ }
+ return null;
+}
+const zeroObservation=():ObservationStat=>({count:0,directionCorrect:0,profitable:0,grossSum:0,netSum:0,predictedNetSum:0});
+function addObservation(stat:ObservationStat,r:ObservationResult):ObservationStat{
+ return {count:stat.count+1,directionCorrect:stat.directionCorrect+(Math.sign(r.grossPct)===Math.sign(r.predictedGross)?1:0),profitable:stat.profitable+(r.netPct>0?1:0),grossSum:stat.grossSum+r.grossPct,netSum:stat.netSum+r.netPct,predictedNetSum:stat.predictedNetSum+r.predictedNet};
+}
+export function observeForecasts(previous:ObservationLedger|undefined,forecasts:Forecast[],quotes:Record<string,Quote>,now:number,s:Settings):ObservationLedger{
+ const ledger=previous??{pending:[],latest:[],total:zeroObservation(),byPair:{},expired:0};
+ let total=ledger.total,expired=ledger.expired;const byPair={...ledger.byPair},latest=[...ledger.latest],pending:Observation[]=[];
+ for(const o of ledger.pending){
+  if(now<o.due){pending.push(o);continue;}
+  const q=quotes[o.pair];
+  if(q&&q.updatedAt>=o.due&&q.updatedAt<=o.due+90000&&now-q.updatedAt<=25000){
+   const grossPct=((q.bid+q.ask)/2/o.entryMid-1)*100;
+   const netPct=(q.bid*(1-o.slippagePct/100)*(1-o.feePct/100)/(o.entryAsk*(1+o.slippagePct/100)*(1+o.feePct/100))-1)*100;
+   const r={pair:o.pair,at:o.at,finished:q.updatedAt,predictedGross:o.grossPct,predictedNet:o.netPct,grossPct,netPct};
+   total=addObservation(total,r);byPair[o.pair]=addObservation(byPair[o.pair]??zeroObservation(),r);latest.push(r);
+  }else if(now>o.due+90000)expired++;else pending.push(o);
+ }
+ for(const f of forecasts){
+  const q=quotes[f.pair];if(!q||now-q.updatedAt>25000||pending.some(o=>o.pair===f.pair&&o.at===q.updatedAt))continue;
+  pending.push({pair:f.pair,at:q.updatedAt,due:q.updatedAt+f.horizon*60000,entryAsk:q.ask,entryMid:(q.bid+q.ask)/2,grossPct:f.grossPct,netPct:f.netPct,probabilityNet:f.probabilityNet,feePct:s.feePct,slippagePct:s.slippagePct});
+ }
+ return {pending,latest:latest.slice(-100),total,byPair,expired};
 }

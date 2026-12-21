@@ -1,4 +1,4 @@
-import {isPair,normalizeSettings,newPaper,forecastMarket,rankForecasts,paperTick,closePaper,paperValue,referenceTick,madridDay,prepareRotation,rotationBudget,rotationFloor,rotationFinish,
+import {isPair,normalizeSettings,newPaper,forecastMarket,rankForecasts,paperTick,closePaper,paperValue,referenceTick,madridDay,prepareRotation,rotationBudget,rotationFloor,rotationFinish,screenMarket,eligibleScreen,selectMarkets,selectRotation,observeForecasts,
   type Settings,type Paper,type Market,type Pair,type Candle,type Signal,type Lab,type Quote,type Forecast,type UniverseAsset} from "./engine.ts";
 
 // Same dedicated public verification key used by the existing signed Facturas server bridge.
@@ -92,10 +92,10 @@ async function marketData(pair:Pair,q?:Quote,key=symbol(pair)):Promise<Market>{
 function quoteOf(m:Quote):Quote{return {pair:m.pair,bid:m.bid,ask:m.ask,updatedAt:m.updatedAt};}
 const excluded=new Set(["EUR","USD","USDT","USDC","DAI","PYUSD","USDE","USDG","USDS","TUSD","FDUSD","EURT","EURC","EURS","EUROP","GBP","CAD","CHF","JPY","AUD","XAU","XAG","PAXG","XAUT"]);
 const spreadOf=(q:Quote)=>(q.ask-q.bid)/((q.ask+q.bid)/2)*100;
-async function discover(s:Settings):Promise<{shortlist:UniverseAsset[];universeCount:number;eligibleCount:number}>{
- if(s.marketMode==="single")return {shortlist:[{pair:s.pair,symbol:symbol(s.pair),volumeEur:0,spreadPct:0,minEur:0}],universeCount:1,eligibleCount:1};
+async function discover(s:Settings):Promise<{universe:UniverseAsset[];universeCount:number;eligibleCount:number}>{
+ if(s.marketMode==="single")return {universe:[{pair:s.pair,symbol:symbol(s.pair),volumeEur:0,spreadPct:0,minEur:0}],universeCount:1,eligibleCount:1};
  const [pairs,tickers]=await Promise.all([kraken("AssetPairs",{country_code:"ES",aclass_base:"currency"}),kraken("Ticker")]);
- const assets:{asset:UniverseAsset;score:number}[]=[];
+ const assets:UniverseAsset[]=[];
  let count=0;
  for(const [key,v] of Object.entries(pairs)){
   const pair=String(v?.wsname??"").replace(/^XBT\//,"BTC/");
@@ -104,22 +104,19 @@ async function discover(s:Settings):Promise<{shortlist:UniverseAsset[];universeC
   const t=tickers[key]??tickers[v.altname],q=parseQuote(pair,t);
   if(!q)continue;
   const volume=Number(t?.v?.[1])*Number(t?.p?.[1]),spread=spreadOf(q);
-  const minEur=Math.max(Number(v.costmin??0),Number(v.ordermin??0)*q.ask);
+  const orderMin=Number(v.ordermin??0),costMin=Number(v.costmin??0),minEur=Math.max(costMin,orderMin*q.ask);
   const range=(Number(t?.h?.[1])-Number(t?.l?.[1]))/q.ask;
-  if(!Number.isFinite(volume)||volume<100000||!Number.isFinite(minEur)||minEur>s.orderSize/(1+s.feePct/100)||spread>Math.max(.15,s.historicalSpreadPct*2)||!Number.isFinite(range))continue;
-  assets.push({asset:{pair,symbol:key,volumeEur:volume,spreadPct:spread,minEur},score:Math.log10(volume)*Math.min(.4,Math.max(.005,range))});
+  if(!Number.isFinite(volume)||volume<100000||!Number.isFinite(minEur)||minEur>s.orderSize/(1+s.feePct/100)||!Number.isFinite(range))continue;
+  assets.push({pair,symbol:key,volumeEur:volume,spreadPct:spread,minEur,orderMin,costMin,range24Pct:Math.max(0,range*100)});
  }
- assets.sort((a,b)=>b.score-a.score);
- // Reserve the most liquid qualified asset as one candidate for comparison.
- const liquid=[...assets].sort((a,b)=>b.asset.volumeEur-a.asset.volumeEur)[0]?.asset;
- const shortlist=[...(liquid?[liquid]:[]),...assets.map(x=>x.asset).filter(a=>a.pair!==liquid?.pair)].slice(0,s.scanLimit);
- if(!shortlist.length)throw new Error("No eligible markets");
- return {shortlist,universeCount:count,eligibleCount:assets.length};
+ if(!assets.length)throw new Error("No eligible markets");
+ // Retain every liquid, affordable market. Current spread is rechecked in every minute screen.
+ return {universe:assets,universeCount:count,eligibleCount:assets.length};
 }
 async function quotesFor(assets:{pair:Pair;symbol:string}[]):Promise<Record<string,Quote>>{
  const unique=[...new Map(assets.map(a=>[a.pair,a])).values()];
  if(!unique.length)return {};
- const tickers=await kraken("Ticker",{pair:unique.map(a=>a.symbol).join(",")});
+ const tickers=unique.length>60?await kraken("Ticker"):await kraken("Ticker",{pair:unique.map(a=>a.symbol).join(",")});
  const quotes:Record<string,Quote>={};
  // The single-pair response may use Kraken's legacy key rather than the input name.
  for(const a of unique){const t=tickers[a.symbol]??tickers[symbol(a.pair)]??tickers[a.pair]??(unique.length===1?Object.values(tickers)[0]:undefined);const q=parseQuote(a.pair,t);if(q)quotes[a.pair]=q;}
@@ -151,10 +148,15 @@ async function tick(){
   const rotation=prepareRotation(lab.rotation,settings,now);
  const daily=lab.daily?.day===madridDay(now)?lab.daily:{day:madridDay(now),main:paperValue(current.paper),explore:paperValue(lab.exploration),reference:lab.reference?.value??null};
  try{
-  if(!lab.shortlist.length||now-lab.broadAt>600000){
-   try{lab={...lab,...await discover(settings),broadAt:now};}catch(e){if(!lab.shortlist.length)throw e;}
+  if(!lab.universe?.length||now-lab.broadAt>600000){
+   try{lab={...lab,...await discover(settings),broadAt:now};}catch(e){if(!lab.universe?.length)throw e;}
   }
-  const assets=[...lab.shortlist];
+  const scan=Math.floor(now/60000)!==Math.floor(lab.scanAt/60000)||!lab.screen?.length;
+  const assets=[...(scan||!lab.shortlist.length?lab.universe!:lab.shortlist)];
+  // Obtain quotes for maturing hypothetical observations even if a pair left the latest shortlist.
+  for(const o of lab.observations?.pending??[])if(o.due<=now&&!assets.some(a=>a.pair===o.pair)){
+    assets.push({pair:o.pair,symbol:symbol(o.pair),volumeEur:0,spreadPct:0,minEur:0});
+  }
   for(const pair of [current.paper.position?.pair,lab.exploration.position?.pair,rotation.paper.position?.pair,lab.reference?.pair]){
    if(pair&&!assets.some(a=>a.pair===pair)){
     // Retrieve the exact quote separately, avoiding a symbol mismatch in a batch.
@@ -167,38 +169,45 @@ async function tick(){
   if(!Object.keys(batch).length)throw new Error("No fresh quotes");
   const isFresh=(q:Quote|undefined)=>q&&q.updatedAt>=now-1000&&Date.now()-q.updatedAt<25000;
   let candidates=lab.forecasts,scanAt=lab.scanAt,scanErrors=lab.scanErrors;
-  const scan=Math.floor(now/60000)!==Math.floor(lab.scanAt/60000);
+  let screen=lab.screen??[],analysedAt=lab.analysedAt??{},shortlist=lab.shortlist;
   if(scan){
-   const results=await Promise.allSettled(lab.shortlist.map(async a=>{
+   screen=screenMarket(lab.universe!,batch,screen,Date.now(),settings);
+   const qualified=eligibleScreen(screen,settings);
+   shortlist=selectMarkets(qualified,analysedAt,settings.scanLimit);
+   lab={...lab,eligibleCount:qualified.length,screenAt:now};
+   analysedAt={...analysedAt,...Object.fromEntries(shortlist.map(a=>[a.pair,now]))};
+   const results=await Promise.allSettled(shortlist.map(async a=>{
     const q=batch[a.pair];if(!q) return null;
     return forecastMarket(await marketData(a.pair,q,a.symbol),settings,a.volumeEur);
    }));
    candidates=rankForecasts(results.flatMap(r=>r.status==="fulfilled"&&r.value?[r.value]:[]));
-   scanAt=now;scanErrors=lab.shortlist.length-candidates.length;
+   scanAt=now;scanErrors=shortlist.length-candidates.length;
   }
   const freshForecasts=scan&&now-lab.broadAt<=600000?candidates.filter(f=>isFresh(quotes[f.pair])&&f.spreadPct<=Math.max(.15,settings.historicalSpreadPct*2)): [];
   const best=freshForecasts.find(f=>f.netPct>0&&f.probabilityNet>=settings.threshold/100);
   const explore=[...freshForecasts].sort((a,b)=>b.grossPct-a.grossPct||b.probabilityUp-a.probabilityUp)[0];
   const get=(pair:Pair|undefined)=>pair&&isFresh(quotes[pair])?quotes[pair]:undefined;
-  const fallbackPair=lab.shortlist.find(a=>get(a.pair))?.pair;
+  const fallbackPair=shortlist.find(a=>get(a.pair))?.pair??Object.values(batch)[0]?.pair;
   const paper=advance(current.paper,get(current.paper.position?.pair??best?.pair??fallbackPair),current.paper.position?undefined:best,settings);
   const exploration=advance(lab.exploration,get(lab.exploration.position?.pair??explore?.pair??fallbackPair),lab.exploration.position?undefined:explore,settings,true);
   // Sample small real-market paper trades even when the strict model cannot justify entry.
   // Fees are unchanged; daily pauses retain all P/L and clear only at the next Madrid day.
-  const budget=rotationBudget(rotation.paper,settings);
-  const rotateCandidate=[...freshForecasts].filter(f=>budget>=5&&(lab.shortlist.find(a=>a.pair===f.pair)?.minEur??Infinity)<=budget/(1+settings.feePct/100))
-    .sort((a,b)=>b.grossPct-a.grossPct||b.probabilityUp-a.probabilityUp)[0];
+  const pick=selectRotation(freshForecasts,shortlist,rotation.paper,settings,now);
+  const rotateCandidate=pick?.forecast;
+  const budget=pick?.budget??rotationBudget(rotation.paper,settings);
   const rotated=advance(rotation.paper,get(rotation.paper.position?.pair??rotateCandidate?.pair??fallbackPair),
     rotation.paper.position||rotation.paper.halt?undefined:rotateCandidate,{...settings,orderSize:budget},true,rotationFloor(rotation,settings));
   const nextRotation=rotationFinish(rotation,rotated,settings);
-  const referencePair=lab.reference?.pair??[...lab.shortlist].sort((a,b)=>b.volumeEur-a.volumeEur)[0]?.pair;
+  const rotationSelection=!rotation.paper.position&&rotated.position&&pick?{pair:pick.forecast.pair,budget:rotated.position.budget,netPct:pick.forecast.netPct,grossPct:pick.forecast.grossPct,at:now}:lab.rotationSelection??null;
+  const observations=observeForecasts(lab.observations,scan?freshForecasts:[],quotes,Date.now(),settings);
+  const referencePair=lab.reference?.pair??[...lab.universe!].sort((a,b)=>b.volumeEur-a.volumeEur)[0]?.pair;
   const referenceQuote=get(referencePair);
   const reference=referenceQuote?referenceTick(lab.reference,referenceQuote,settings):lab.reference;
   const lead=candidates[0];
-  const display=get(paper.position?.pair??lead?.pair??lab.shortlist[0]?.pair)??current.quote;
+  const display=get(paper.position?.pair??lead?.pair??shortlist[0]?.pair)??current.quote;
   const signal=lead?{probability:lead.probabilityNet,samples:lead.samples,positiveRate:lead.probabilityUp,trainedThrough:lead.trainedThrough}:null;
   // Keep the previous day's closing sampled value as the next opening baseline; the first day starts with the experiment's observed balance.
-  lab={...lab,rotation:nextRotation,forecasts:candidates,scanAt,scanErrors,quotes:Object.fromEntries(Object.entries(quotes).filter(([k,q])=>Date.now()-q.updatedAt<120000)),exploration,reference,daily:{...daily,reference:daily.reference??settings.capital}};
+  lab={...lab,rotation:nextRotation,rotationSelection,screen,shortlist,analysedAt,observations,forecasts:candidates,scanAt,scanErrors,quotes:Object.fromEntries(Object.entries(quotes).filter(([k,q])=>Date.now()-q.updatedAt<120000)),exploration,reference,daily:{...daily,reference:daily.reference??settings.capital}};
   const saved=await patchState(current,{settings,paper,lab,quote:display?quoteOf(display):null,signal,last_tick_ms:now,last_success_ms:Date.now(),last_error:null,tick_count:current.tick_count+1});
   return {ok:true,reason:saved?"processed":"conflict"};
  }catch(e){
