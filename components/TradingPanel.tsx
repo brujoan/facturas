@@ -196,7 +196,7 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
   const portfolioValue=paper.position&&positionQuote&&positionFresh?liquidationValue(paper,positionQuote.bid,settings):paper.position?(paper.equity.at(-1)?.value??paper.cash+paper.position.budget):paper.cash;
   const net=portfolioValue-paper.initial;
   const win=paper.closedCount?paper.wins/paper.closedCount*100:0;
-  const leader=lab?.forecasts[0];
+  const leader=lab?.rotationLead;
   const stale=!workerFresh||Boolean(cloud.workerError||cloudError)||!lab?.scanAt||Date.now()-lab.scanAt>120000;
   const decision=!running?"Simulación pausada":stale?"Esperando datos recientes":rp?.halt??(rp?.position?"Posición abierta":lab?.decision??"Esperando un análisis");
   const recent=obs?.latest.slice(-3).reverse()??[];
@@ -221,7 +221,7 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
     {view==="live"&&<>
       <article className="panel tr-rotation">
 
-        <div className="tr-section-head"><h2>Rotación · {settings.horizon} min</h2><span className="muted">{lab?.forecasts.length??0} previsiones de {lab?.eligibleCount??0} pares aptos</span></div>
+        <div className="tr-section-head"><h2>Rotación · {rp?.position?.horizonMinutes?rp.position.horizonMinutes+" min":"5 min a 4 h"}</h2><span className="muted">{lab?.forecasts.length??0} pares analizados de {lab?.eligibleCount??0} pares aptos</span></div>
         <div className="stats-grid tr-stats">
           <Metric label="Capital virtual" value={fmt(rv)} detail={rp?`Inicial: ${fmt(rp.initial)}`:"Esperando primer ciclo"}/>
           <Metric label="Resultado acumulado" value={fmtSigned(rv-(rp?.initial??settings.capital))} className={amountsVisible?tone(rv-(rp?.initial??settings.capital)):""} detail={rotation&&amountsVisible?`Hoy: ${pct((rv/rotation.dayOpening-1)*100)}`:"—"}/>
@@ -234,10 +234,17 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
 
         <div className="tr-now" role="status"><div><small>Decisión de rotación</small><b>{decision}</b>
         {rp?.position&&<span>{rp.position.pair} · {fmt(rp.position.budget)} · salida prevista {stamp(rp.position.entryAt+(rp.position.horizonMinutes??settings.horizon)*60000)}</span>}
-        </div><div><small>Mejor previsión neta del análisis</small><b>{leader&&!stale?leader.pair+" · "+pct(leader.netPct):"—"}</b>
+        </div><div><small>Mejor previsión neta ajustada</small><b>{leader&&!stale?leader.pair+" · "+leader.horizon+" min · "+pct(leader.netPct):"—"}</b>
         <button className="tr-asset" onClick={()=>setView("market")}>Ver mercado</button></div></div>
       </article>
-      <article className="panel tr-brief"><div className="tr-section-head"><h2>Últimas previsiones evaluadas</h2><span className="muted">{pendingCount} pendientes</span></div>
+      <article className="panel tr-brief"><div className="tr-section-head"><h2>Comparativa de plazos</h2><span className="muted">Simulación · sin efecto en el saldo</span></div>
+        <div className="table-scroll"><table className="data-table tr-table"><thead><tr><th>Plazo</th><th>Mejor par ahora</th><th>Neto previsto ajustado</th><th>Casos cerrados</th><th>Media al {pct(settings.feePct)}</th><th>Media al 0,25 %</th></tr></thead>
+        <tbody>{lab?.trials?.map(t=><tr key={t.h}><td><b>{t.h===240?"4 h":t.h+" min"}</b></td><td>{!stale&&t.lead?t.lead.pair:"—"}</td><td className={tone(!stale?t.lead?.adjusted??0:0)}>{!stale&&t.lead?pct(t.lead.adjusted):"—"}</td><td>{t.count}</td><td className={tone(t.sum)}>{t.count?pct(t.sum/t.count):"—"}</td><td className={tone(t.cheapSum)}>{t.count?pct(t.cheapSum/t.count):"—"}</td></tr>)}</tbody></table></div>
+        <details><summary>Cómo se mide cada plazo</summary><p>Se sigue un candidato por plazo hasta el vencimiento, incluso con previsión negativa. Las dos medias usan precios de Kraken y distintas comisiones por lado. No incluyen salidas anticipadas. La rotación solo compra con previsión ajustada positiva.</p>
+        <p>Tras 20 casos por plazo, se descuenta el exceso de optimismo observado, hasta 0,75 puntos porcentuales. La ruptura exige superar los máximos de 20 velas con al menos el doble del volumen medio.</p>
+        {lab?.trials?.map(t=><p key={t.h}><b>{t.h} min</b> · {t.wins} rentables · {t.expired} caducados · {t.breaks??0} rupturas evaluadas {t.breaks?"("+pct((t.breakSum??0)/t.breaks)+" de media)":""} · {t.sample?"Siguiendo "+t.sample.pair+" hasta "+stamp(t.sample.updatedAt+t.h*60000):"Sin muestra abierta"}</p>)}</details>
+      </article>
+      <article className="panel tr-brief"><div className="tr-section-head"><h2>Últimas previsiones · {settings.horizon} min</h2><span className="muted">{pendingCount} pendientes</span></div>
       {recent.length?<div className="tr-mini">{recent.map(r=><div key={r.pair+r.at}><b>{r.pair}</b><small>{stamp(r.at)}</small><span>Previsto {pct(r.predictedNet)}</span><strong className={tone(r.netPct)}>Observado {pct(r.netPct)}</strong></div>)}</div>:<p className="muted">Esperando las primeras cotizaciones de salida.</p>}
       <p className="muted">Resultados hipotéticos tras costes. El saldo solo cambia con las operaciones simuladas.</p></article>
       <article className="panel tr-brief"><div className="tr-section-head"><h2>Últimos cierres de rotación</h2><button className="tr-asset" onClick={()=>setView("history")}>Ver historial</button></div>
@@ -245,7 +252,7 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
       {!rp?.trades.length&&<p className="muted">Sin cierres de rotación.</p>}</article>
     </>}
     {view==="market"&&<div className="stack">
-      <article className="panel tr-scan"><div className="tr-section-head"><div><h2>Explorador multi-activo</h2><p className="muted">Kraken spot EUR · comparación de todo el universo elegible cada minuto · análisis OHLC por prioridad y rotación</p></div><span className="tr-quote-state">{lab?.scanAt?stamp(lab.scanAt):"Esperando primer análisis"}</span></div>
+      <article className="panel tr-scan"><div className="tr-section-head"><div><h2>Explorador · {settings.horizon} min</h2><p className="muted">Kraken spot EUR · comparación de todo el universo elegible cada minuto · análisis OHLC por prioridad y rotación</p></div><span className="tr-quote-state">{lab?.scanAt?stamp(lab.scanAt):"Esperando primer análisis"}</span></div>
         <div className="tr-scan-summary"><span><b>{lab?.universeCount??0}</b> mercados detectados</span><span><b>{lab?.screen?.length??0}</b> con cotización en el último barrido</span><span><b>{lab?.eligibleCount??0}</b> aptos ahora</span><span><b>{coverage}</b> consultados en 15 min</span><span><b>{lab?.forecasts.length??0}</b> previsiones nuevas</span><span><b>{lab?.scanErrors??0}</b> sin datos suficientes</span></div>
         {lab?.forecasts.length?<div className="table-scroll"><table className="data-table tr-table"><thead><tr><th>Activo</th><th className="right">Subida bruta est.</th><th className="right">Resultado neto est.</th><th className="right">Prob. subida</th><th className="right">Prob. beneficio</th><th className="right">Spread</th><th>Señal</th></tr></thead><tbody>{lab.forecasts.map(f=><tr key={f.pair}><td><button className="tr-asset" onClick={()=>{if(f.pair!==pair)setMarket(null);setChartPair(f.pair);setBacktest(null);}}>{f.pair}</button></td><td className={`right ${tone(f.grossPct)}`}>{pct(f.grossPct)}</td><td className={`right ${tone(f.netPct)}`}><b>{pct(f.netPct)}</b></td><td className="right">{pct(f.probabilityUp*100)}</td><td className="right">{pct(f.probabilityNet*100)}</td><td className="right">{pct(f.spreadPct)}</td><td>{Date.now()-f.updatedAt>120000?"Antigua":f.netPct>0&&f.probabilityNet>=settings.threshold/100?"Candidata":"Esperar"}</td></tr>)}</tbody></table></div>:<div className="tr-empty">Esperando las primeras previsiones válidas.</div>}
         <p className="tr-note">Estimaciones estadísticas de {settings.horizon} min. La mitad de las plazas del análisis se asigna a movimientos recientes y la otra mitad a los pares menos consultados. No se reserva una plaza para BTC. El resultado neto descuenta comisiones, spread y deslizamiento.</p>
@@ -328,7 +335,7 @@ export default function TradingPanel({active,amountsVisible,onToggleAmounts}:{ac
           <label>Objetivo diario (%)<input type="number" min="1" max="100" value={settingsDraft.dailyTargetPct} onChange={e=>setNumber("dailyTargetPct",e.target.value)}/></label>
           <label>Capital inicial (€)<input type="number" min="10" max="10000" value={settingsDraft.capital} onChange={e=>setNumber("capital",e.target.value)}/></label>
           <label>Importe por operación (€)<input type="number" min="5" max={settingsDraft.capital} value={settingsDraft.orderSize} onChange={e=>setNumber("orderSize",e.target.value)}/></label>
-          <label>Tiempo máximo y horizonte<select value={settingsDraft.horizon} onChange={e=>setNumber("horizon",e.target.value)}>{[1,3,5,10,15].map(m=><option key={m} value={m}>{m} min</option>)}</select></label>
+          <label>Horizonte de referencia (predictiva y exploración)<select value={settingsDraft.horizon} onChange={e=>setNumber("horizon",e.target.value)}>{[1,3,5,10,15].map(m=><option key={m} value={m}>{m} min</option>)}</select></label>
           <label>Umbral del modelo (%)<input type="number" min="50" max="95" step="1" value={settingsDraft.threshold} onChange={e=>setNumber("threshold",e.target.value)}/></label>
           <label>Comisión por transacción (%)<input type="number" min="0" max="3" step=".01" value={settingsDraft.feePct} onChange={e=>setNumber("feePct",e.target.value)}/></label>
           <label>Deslizamiento por lado (%)<input type="number" min="0" max="2" step=".01" value={settingsDraft.slippagePct} onChange={e=>setNumber("slippagePct",e.target.value)}/></label>

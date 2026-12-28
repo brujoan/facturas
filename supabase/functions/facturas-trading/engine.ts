@@ -220,16 +220,16 @@ export type ObservationLedger={pendingCount?:number;pending:Observation[];latest
 export type Reference={pair:Pair;entryAt:number;entry:number;quantity:number;value:number;updatedAt:number};
 export type Daily={day:string;main:number;explore:number;reference:number|null};
 export type Rotation={paper:Paper;startedAt:number;day:string;dayOpening:number};
-export type Lab={decision?:string;rotation?:Rotation;universe?:UniverseAsset[];screen?:ScreenAsset[];analysedAt?:Record<string,number>;screenAt?:number;observations?:ObservationLedger;rotationSelection?:{pair:Pair;budget:number;netPct:number;grossPct:number;at:number}|null;universeCount:number;eligibleCount:number;shortlist:UniverseAsset[];broadAt:number;scanAt:number;forecasts:Forecast[];quotes:Record<string,Quote>;exploration:Paper;reference:Reference|null;daily:Daily|null;scanErrors:number};
-export function forecastMarket(m:Market,s:Settings,volumeEur=0):Forecast|null {
- const c=m.candles, through=c.at(-1)?.time??0, current=features(c,c.length-1);
+export type Lab={trials?:Trial[];rotationLead?:Forecast|null;decision?:string;rotation?:Rotation;universe?:UniverseAsset[];screen?:ScreenAsset[];analysedAt?:Record<string,number>;screenAt?:number;observations?:ObservationLedger;rotationSelection?:{pair:Pair;budget:number;netPct:number;grossPct:number;at:number}|null;universeCount:number;eligibleCount:number;shortlist:UniverseAsset[];broadAt:number;scanAt:number;forecasts:Forecast[];quotes:Record<string,Quote>;exploration:Paper;reference:Reference|null;daily:Daily|null;scanErrors:number};
+export function forecastMarket(m:Market,s:Settings,volumeEur=0,cache?:(number[]|null)[]):Forecast|null {
+ const c=m.candles, through=c.at(-1)?.time??0, current=cache?cache[c.length-1]:features(c,c.length-1);
  if(!current||c.length<150||m.updatedAt-through>180000)return null;
  const h=s.horizon;
  const rows:{x:number[];r:number}[]=[];
  for(let i=20;i+h+1<c.length;i++){
   const end=i+h+1;
   if(c[end].time-c[i].time!==(h+1)*60000||c[i+1].open<=0)continue;
-  const x=features(c,i);
+  const x=cache?cache[i]:features(c,i);
   if(x)rows.push({x,r:c[end].open/c[i+1].open-1});
  }
  if(rows.length<100)return null;
@@ -356,4 +356,58 @@ export function observeForecasts(previous:ObservationLedger|undefined,forecasts:
   pending.push({pair:f.pair,at:q.updatedAt,due:q.updatedAt+f.horizon*60000,entryAsk:q.ask,entryMid:(q.bid+q.ask)/2,grossPct:f.grossPct,netPct:f.netPct,probabilityNet:f.probabilityNet,feePct:s.feePct,slippagePct:s.slippagePct});
  }
  return {pending,latest:latest.slice(-100),total,byPair,expired};
+}
+
+export const WINDOWS=[5,15,30,60,240];
+export type Setup=Forecast & {volumeRatio:number;breakout:boolean;adjusted:number};
+export type Trial={breaks?:number;breakSum?:number;h:number;lead:Setup|null;sample:Setup|null;count:number;expired:number;wins:number;sum:number;cheapSum:number;bias:number;last?:{pair:Pair;net:number;cheap:number;time:number};};
+export function emptyTrial(h:number):Trial{
+ return {h,lead:null,sample:null,count:0,expired:0,wins:0,sum:0,cheapSum:0,bias:0};
+}
+export function forecastsForWindows(m:Market,s:Settings,volume:number):Setup[]{
+ const c=m.candles;
+ if(c.length<150)return [];
+ const cache=c.map((_,i)=>features(c,i));
+ const prior=c.slice(-21,-1),avg=mean(prior.map(x=>x.volume)),last=c[c.length-1];
+ const volumeRatio=avg>0?last.volume/avg:0;
+ const breakout=last.close>Math.max(...prior.map(x=>x.high));
+ return [...new Set([...WINDOWS,s.horizon])].flatMap(horizon=>{
+  const f=forecastMarket(m,{...s,horizon},volume,cache);
+  return f?[{...f,volumeRatio,breakout,adjusted:f.netPct}]:[];
+ });
+}
+// One non-overlapping best-candidate observation per window. No cash, no orders.
+export function updateTrials(old:Trial[]|undefined,forecasts:Setup[]|null,quotes:Record<string,Quote>,now:number,s:Settings):Trial[]{
+ return WINDOWS.map(h=>{
+  const t={...(old?.find(x=>x.h===h)??emptyTrial(h))};
+  const o=t.sample;
+  if(o){
+   const due=o.updatedAt+h*60000,q=quotes[o.pair];
+   if(q&&q.updatedAt>=due&&q.updatedAt<=due+90000&&now-q.updatedAt<=25000&&q.bid>0){
+    const value=(rate:number)=>(exitPrice(q.bid,s)*(1-rate)/(entryPrice(o.ask,s)*(1+rate))-1)*100;
+    const net=value(fee(s)),cheap=value(.0025);
+    if(o.breakout&&o.volumeRatio>=2){t.breaks=(t.breaks??0)+1;t.breakSum=(t.breakSum??0)+net;}
+    t.count++;t.sum+=net;t.cheapSum+=cheap;t.wins+=Number(net>0);
+    t.bias+= (Math.max(-2,Math.min(2,net-o.netPct))-t.bias)/Math.min(t.count,30);
+    t.last={pair:o.pair,net,cheap,time:q.updatedAt};t.sample=null;
+   }else if(now>due+90000){t.expired++;t.sample=null;}
+  }
+  if(forecasts){
+   // Previous completed errors may discount optimistic windows, never boost a negative forecast.
+   const penalty=t.count>=20?Math.min(.75,Math.max(0,-t.bias)):0;
+   const ranked=forecasts.filter(f=>f.horizon===h&&now-f.updatedAt<=25000&&now-f.trainedThrough<=180000)
+    .map(f=>({...f,adjusted:f.netPct-penalty}))
+    .sort((a,b)=>b.adjusted-a.adjusted||Number(b.breakout&&b.volumeRatio>=2)-Number(a.breakout&&a.volumeRatio>=2)||b.volumeRatio-a.volumeRatio);
+   t.lead=ranked[0]??null;
+   if(!t.sample&&t.lead&&(!t.last||t.lead.updatedAt>=t.last.time))t.sample=t.lead;
+  }
+  return t;
+ });
+}
+export function adjustedPool(rows:Setup[],trials:Trial[]):Forecast[]{
+ return rankForecasts(rows.flatMap(f=>{
+  const t=trials.find(x=>x.h===f.horizon);
+  if(!t?.lead)return [];
+  return [{...f,netPct:f.netPct-(t.lead.netPct-t.lead.adjusted)}];
+ }));
 }
