@@ -104,3 +104,18 @@ assert.equal(observeForecasts(firstObs,[],{},at+400000,DEFAULT_SETTINGS).expired
 console.log("Broad-market selection and observation checks OK");
 
 assert.equal(selectRotation([f("BTC/EUR",.2,-1.5),f("ALT/EUR",1.7,0)],testAssets,paper0,DEFAULT_SETTINGS,at),null);
+import {updateTrials,adjustedPool,forecastsForWindows} from "../lib/trading.ts";
+const multi=forecastsForWindows(market(649),s,500000);
+assert.deepEqual(multi.map(f=>f.horizon),[5,15,30,60,240]);
+const setup={...f("ALT/EUR",2,.2),adjusted:.2,volumeRatio:3,breakout:true};
+const windows=updateTrials(undefined,[setup],{},at,DEFAULT_SETTINGS);
+assert.equal(windows[0].sample.pair,"ALT/EUR");
+assert.equal(updateTrials(windows,null,tick(at+240000),at+240000,DEFAULT_SETTINGS)[0].count,0);
+const done=updateTrials(windows,null,tick(at+300000),at+300000,DEFAULT_SETTINGS);
+assert.equal(done[0].count,1);
+assert.ok(done[0].cheapSum>done[0].sum);
+assert.equal(done[0].breaks,1);
+assert.equal(updateTrials(windows,null,{},at+400000,DEFAULT_SETTINGS)[0].expired,1);
+const learned=updateTrials([{...done[0],count:20,bias:-1}],[setup],{},at,DEFAULT_SETTINGS);
+assert.ok(adjustedPool([setup],learned)[0].netPct<0);
+assert.equal(windows[0].count,0);

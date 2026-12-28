@@ -1,4 +1,4 @@
-import {isPair,normalizeSettings,newPaper,forecastMarket,rankForecasts,paperTick,closePaper,paperValue,referenceTick,madridDay,prepareRotation,rotationBudget,rotationFloor,rotationFinish,screenMarket,eligibleScreen,selectMarkets,selectRotation,observeForecasts,
+import {isPair,normalizeSettings,newPaper,forecastsForWindows,updateTrials,adjustedPool,type Setup,rankForecasts,paperTick,closePaper,paperValue,referenceTick,madridDay,prepareRotation,rotationBudget,rotationFloor,rotationFinish,screenMarket,eligibleScreen,selectMarkets,selectRotation,observeForecasts,
   type Settings,type Paper,type Market,type Pair,type Candle,type Signal,type Lab,type Quote,type Forecast,type UniverseAsset} from "./engine.ts";
 
 // Same dedicated public verification key used by the existing signed Facturas server bridge.
@@ -169,10 +169,16 @@ async function tick(){
     if(q)lab={...lab,quotes:{...lab.quotes,[pair]:q}};}catch{/* Skip this position until its own reliable quote is available. */}
    }
   }
+  for(const t of lab.trials??[]){
+   const o=t.sample;
+   if(o&&o.updatedAt+t.h*60000<=now&&!assets.some(a=>a.pair===o.pair))
+    assets.push({pair:o.pair,symbol:symbol(o.pair),volumeEur:0,spreadPct:0,minEur:0});
+  }
   const batch=await quotesFor(assets);
   const quotes={...lab.quotes,...batch};
   if(!Object.keys(batch).length)throw new Error("No fresh quotes");
   const isFresh=(q:Quote|undefined)=>q&&q.updatedAt>=now-1000&&Date.now()-q.updatedAt<25000;
+  let rows:Setup[]=[];
   let candidates=lab.forecasts,scanAt=lab.scanAt,scanErrors=lab.scanErrors;
   let screen=lab.screen??[],analysedAt=lab.analysedAt??{},shortlist=lab.shortlist;
   if(scan){
@@ -183,9 +189,10 @@ async function tick(){
 
    const results=await Promise.allSettled(shortlist.map(async a=>{
     const q=batch[a.pair];if(!q) return null;
-    return forecastMarket(await marketData(a.pair,q,a.symbol),settings,a.volumeEur);
+    return forecastsForWindows(await marketData(a.pair,q,a.symbol),settings,a.volumeEur);
    }));
-   candidates=rankForecasts(results.flatMap(r=>r.status==="fulfilled"&&r.value?[r.value]:[]));
+   rows=results.flatMap(r=>r.status==="fulfilled"&&r.value?r.value:[]);
+   candidates=rankForecasts(rows.filter(f=>f.horizon===settings.horizon));
    analysedAt={...analysedAt,...Object.fromEntries(candidates.map(a=>[a.pair,now]))};
    scanAt=now;scanErrors=shortlist.length-candidates.length;
   }
@@ -198,15 +205,19 @@ async function tick(){
   const exploration=advance(lab.exploration,get(lab.exploration.position?.pair??explore?.pair??fallbackPair),lab.exploration.position?undefined:explore,settings,true);
   // Rotation requires positive expected net return without the predictive account probability threshold.
   // Fees are unchanged; daily pauses retain all P/L and clear only at the next Madrid day.
-  const pick=selectRotation(freshForecasts,shortlist,rotation.paper,settings,now);
+  const usable=rows.filter(f=>now-lab.broadAt<=600000&&isFresh(quotes[f.pair])&&f.spreadPct<=Math.max(.15,settings.historicalSpreadPct*2)&&Date.now()-f.trainedThrough<=180000);
+  const trials=updateTrials(lab.trials,scan?usable:null,quotes,Date.now(),settings);
+  const pool=adjustedPool(usable,trials);
+  const rotationLead=scan?pool[0]??null:lab.rotationLead;
+  const pick=selectRotation(pool,shortlist,rotation.paper,settings,now);
   const rotateCandidate=pick?.forecast;
   const budget=pick?.budget??rotationBudget(rotation.paper,settings);
   const rotated=advance(rotation.paper,get(rotation.paper.position?.pair??rotateCandidate?.pair??fallbackPair),
     rotation.paper.position||rotation.paper.halt?undefined:rotateCandidate,{...settings,orderSize:budget},true,rotationFloor(rotation,settings));
   const nextRotation=rotationFinish(rotation,rotated,settings);
   const decision=rotated.position?"Posición abierta":nextRotation.paper.halt??(rotation.paper.position?"Posición cerrada. Esperando el próximo análisis.":!scan?lab.decision:
-   now-lab.broadAt>600000?"Esperando actualizar la lista de mercados.":!freshForecasts.length?"Sin cotizaciones aptas para entrar.":
-   !freshForecasts.some(f=>f.netPct>0)?"Ninguna previsión supera los costes.":
+   now-lab.broadAt>600000?"Esperando actualizar la lista de mercados.":!pool.length?"Sin cotizaciones aptas para entrar.":
+   !pool.some(f=>f.netPct>0)?"Ninguna previsión supera los costes.":
    !pick?"Los candidatos superan el presupuesto o están en pausa.":"Esperando una vela nueva.");
   const rotationSelection=!rotation.paper.position&&rotated.position&&pick?{pair:pick.forecast.pair,budget:rotated.position.budget,netPct:pick.forecast.netPct,grossPct:pick.forecast.grossPct,at:now}:lab.rotationSelection??null;
   const observations=observeForecasts(lab.observations,scan?freshForecasts:[],quotes,Date.now(),settings);
@@ -217,7 +228,7 @@ async function tick(){
   const display=get(paper.position?.pair??lead?.pair??shortlist[0]?.pair)??current.quote;
   const signal=lead?{probability:lead.probabilityNet,samples:lead.samples,positiveRate:lead.probabilityUp,trainedThrough:lead.trainedThrough}:null;
   // Keep the previous day's closing sampled value as the next opening baseline; the first day starts with the experiment's observed balance.
-  lab={...lab,decision,rotation:nextRotation,rotationSelection,screen,shortlist,analysedAt,observations,forecasts:candidates,scanAt,scanErrors,quotes:Object.fromEntries(Object.entries(quotes).filter(([k,q])=>Date.now()-q.updatedAt<120000)),exploration,reference,daily:{...daily,reference:daily.reference??settings.capital}};
+  lab={...lab,trials,rotationLead,decision,rotation:nextRotation,rotationSelection,screen,shortlist,analysedAt,observations,forecasts:candidates,scanAt,scanErrors,quotes:Object.fromEntries(Object.entries(quotes).filter(([k,q])=>Date.now()-q.updatedAt<120000)),exploration,reference,daily:{...daily,reference:daily.reference??settings.capital}};
   const saved=await patchState(current,{settings,paper,lab,quote:display?quoteOf(display):null,signal,last_tick_ms:now,last_success_ms:Date.now(),last_error:null,tick_count:current.tick_count+1});
   return {ok:true,reason:saved?"processed":"conflict"};
  }catch(e){
